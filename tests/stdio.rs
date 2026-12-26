@@ -79,8 +79,12 @@ impl Client {
     }
 
     fn call(&mut self, id: Value, args: Value) -> Value {
+        self.tool(id, "search_source", args)
+    }
+
+    fn tool(&mut self, id: Value, name: &str, args: Value) -> Value {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":"search_source","arguments":args}}));
+            "params":{"name":name,"arguments":args}}));
         let reply = self.read();
         assert_eq!(reply["id"], id);
         reply
@@ -105,7 +109,7 @@ impl Client {
 fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("Source.cpp");
-    fs::write(&file, "original").unwrap();
+    fs::write(&file, format!("original\n{}", "a\n".repeat(2000))).unwrap();
     let name = format!("test-{}", std::process::id());
     let exe = env!("CARGO_BIN_EXE_codesearch");
     let mut host_cmd = Command::new(exe);
@@ -136,8 +140,14 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         c.write(json!({"jsonrpc":"2.0","id":10,"method":"tools/call",
             "params":{"name":"search_source","arguments":{"query":query}}}));
     }
-    assert_eq!(content(&a.read())["returnedMatches"], 1);
+    let original = content(&a.read());
+    assert_eq!(original["returnedMatches"], 1);
     assert_eq!(content(&b.read())["returnedMatches"], 0);
+    let mut read = json!({"root":original["files"][0]["root"],"file":"Source.cpp",
+                          "startLine":1,"endLine":2001});
+    let first = content(&a.tool(json!(11), "read_source", read.clone()));
+    assert_eq!(first["hasMore"], true);
+    read["cursor"] = first["nextCursor"].clone();
     fs::write(&file, "replacement").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let updated = loop {
@@ -150,8 +160,18 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     };
     assert_eq!(updated["generation"], 2);
     assert_eq!(
+        content(&a.tool(json!(12), "read_source", read.clone()))["error"],
+        "invalid_cursor"
+    );
+    read.as_object_mut().unwrap().remove("cursor");
+    read["expectedGeneration"] = original["generation"].clone();
+    assert_eq!(
+        content(&a.tool(json!(13), "read_source", read))["error"],
+        "stale_generation"
+    );
+    assert_eq!(
         updated["generation"],
-        content(&a.call(json!(12), json!({"query":"replacement"})))["generation"]
+        content(&a.call(json!(14), json!({"query":"replacement"})))["generation"]
     );
     a.close();
     assert_eq!(
@@ -222,9 +242,12 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("ttlMs").is_none());
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0]["name"], "search_source");
-    assert_eq!(listed[0]["inputSchema"]["additionalProperties"], false);
+    assert_eq!(listed.len(), 2);
+    for name in ["search_source", "read_source"] {
+        let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
     let mut args = json!({"query":"Tick","wholeWord":true});
     let first = content(&client.call(json!("first"), args.clone()));
     assert_eq!(first["files"][0]["matches"][0]["line"], 2);
@@ -259,7 +282,13 @@ fn modern_discovery_and_version_errors() {
     request["method"] = json!("tools/list");
     client.write(&request);
     let tools = client.read();
-    assert_eq!(tools["result"]["tools"][0]["name"], "search_source");
+    let tools_list = tools["result"]["tools"].as_array().unwrap();
+    let read = tools_list
+        .iter()
+        .find(|t| t["name"] == "read_source")
+        .unwrap();
+    assert!(tools_list.iter().any(|t| t["name"] == "search_source"));
+    let root = &read["inputSchema"]["properties"]["root"]["enum"][0];
     assert_eq!(tools["result"]["ttlMs"], 0);
     assert_eq!(tools["result"]["cacheScope"], "private");
     request["method"] = json!("tools/call");
@@ -271,6 +300,13 @@ fn modern_discovery_and_version_errors() {
     assert!(reply["result"].get("ttlMs").is_none());
     assert!(reply["result"].get("cacheScope").is_none());
     assert_eq!(content(&reply)["returnedMatches"], 1);
+    request["id"] = json!("a".repeat(190));
+    request["params"]["name"] = json!("read_source");
+    request["params"]["arguments"] = json!({"root":root,"file":"角色.h","startLine":1,"endLine":1});
+    client.write(&request);
+    let reply = client.read();
+    assert_eq!(reply["result"]["resultType"], "complete");
+    assert_eq!(content(&reply)["partialLine"], true);
     request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
     client.write(&request);
     assert_eq!(client.read()["error"]["code"], -32022);
@@ -346,4 +382,157 @@ fn concurrent_searches_keep_their_ids_and_drain_at_eof() {
             if id.is_multiple_of(2) { 2 } else { 0 }
         );
     }
+}
+
+#[test]
+fn reads_exact_snapshot_ranges_without_changing_the_index_or_reopening_files() {
+    let dir = tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.arg("--no-watch");
+    let lines = "    if (ready) { run(); }\r\n".repeat(65);
+    for root in ["Game", "Engine"] {
+        let base = dir.path().join(root);
+        fs::create_dir_all(base.join("Plugins")).unwrap();
+        fs::write(
+            base.join("Plugins/Test.cpp"),
+            format!("\u{feff}{root}\r\n\r\n{lines}尾"),
+        )
+        .unwrap();
+        fs::write(base.join("excluded.ini"), "private").unwrap();
+        cmd.arg("--project-root").arg(base);
+    }
+    let mut client = Client::spawn(cmd, None);
+    let search = content(&client.call(json!(1), json!({"query":"ready"})));
+    assert_eq!(search["files"][0]["root"], "Game");
+    fs::write(dir.path().join("Game/Plugins/Test.cpp"), "changed").unwrap();
+    let mut args = json!({"root":"game","file":"plugins\\TEST.cpp","startLine":1,"endLine":67,
+                          "expectedGeneration":search["generation"]});
+    let page = content(&client.tool(json!(2), "read_source", args.clone()));
+    assert_eq!(
+        page["text"],
+        format!("Game\n\n{}", lines.replace("\r\n", "\n"))
+    );
+    assert_eq!(page["path"], "Plugins/Test.cpp");
+    assert_eq!(page["endLine"], 67);
+    assert_eq!(page["hasMore"], false);
+    assert_eq!(page["eof"], false);
+    args["startLine"] = json!(68);
+    args["endLine"] = json!(100);
+    let page = content(&client.tool(json!(3), "read_source", args.clone()));
+    assert_eq!(page["text"], "尾");
+    assert_eq!(page["endLine"], 68);
+    assert_eq!(page["eof"], true);
+    args["root"] = json!("Engine");
+    args["startLine"] = json!(1);
+    args["endLine"] = json!(1);
+    assert_eq!(
+        content(&client.tool(json!(4), "read_source", args.clone()))["text"],
+        "Engine\n"
+    );
+    for (start, end) in [(0, 1), (3, 2), (69, 69)] {
+        args["startLine"] = json!(start);
+        args["endLine"] = json!(end);
+        assert_eq!(
+            content(&client.tool(json!(5), "read_source", args.clone()))["error"],
+            "invalid_arguments"
+        );
+    }
+    args["startLine"] = json!(1);
+    for file in [
+        "excluded.ini",
+        "../Game/Plugins/Test.cpp",
+        "Plugins/Typo.cpp",
+    ] {
+        args["file"] = json!(file);
+        assert_eq!(
+            content(&client.tool(json!(6), "read_source", args.clone()))["error"],
+            "not_in_index"
+        );
+    }
+    client.close();
+}
+
+#[test]
+fn read_pages_follow_crlf_offsets_across_blocks_and_stop_at_the_requested_line() {
+    let dir = tempdir().unwrap();
+    let lines: Vec<_> = (1..=800)
+        .map(|n| format!("{n} \"汉字\"\\\t{}", "x".repeat(100)))
+        .collect();
+    fs::write(dir.path().join("lines.cpp"), lines.join("\r\n")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let mut client = Client::spawn(cmd, None);
+    let mut args = json!({"root":root, "file":"lines.cpp", "startLine":650, "endLine":799});
+    let mut next = 650;
+    let mut text = String::new();
+    loop {
+        let page = content(&client.tool(json!(1), "read_source", args.clone()));
+        assert_eq!(page["startLine"], next);
+        assert_eq!(page["partialLine"], false);
+        assert!(page.get("startByte").is_none() && page.get("endByte").is_none());
+        assert_eq!(page["eof"], false);
+        let part = page["text"].as_str().unwrap();
+        assert!(part.ends_with('\n'));
+        next += part.lines().count();
+        assert_eq!(page["endLine"], next - 1);
+        text.push_str(part);
+        if page["hasMore"] == false {
+            assert!(page.get("nextCursor").is_none());
+            break;
+        }
+        args["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(args["cursor"].is_string());
+    assert_eq!(text, lines[649..799].join("\n") + "\n");
+    let reply = client.call(json!(2), json!({"query":"汉字", "cursor":args["cursor"]}));
+    assert_eq!(content(&reply)["error"], "invalid_cursor");
+    client.close();
+}
+
+#[test]
+fn read_continuations_split_only_oversized_lines() {
+    let mut client = Client::new();
+    let search = content(&client.call(json!(1), json!({"query":"Quoted"})));
+    let mut args =
+        json!({"root":search["files"][0]["root"],"file":"角色.h","startLine":2,"endLine":4});
+    let mut text = String::new();
+    let mut byte = 0;
+    let mut line = 2;
+    loop {
+        let page = content(&client.tool(json!("a".repeat(190)), "read_source", args.clone()));
+        assert_eq!(page["partialLine"], true);
+        assert_eq!(page["startLine"], line);
+        assert_eq!(page["endLine"], line);
+        assert_eq!(page["startByte"], byte);
+        let part = page["text"].as_str().unwrap();
+        assert!(!part.is_empty());
+        text.push_str(part);
+        byte += part.strip_suffix('\n').unwrap_or(part).len();
+        assert_eq!(page["endByte"], byte);
+        if part.ends_with('\n') {
+            line += 1;
+            byte = 0;
+        }
+        if page["hasMore"] == false {
+            break;
+        }
+        assert_ne!(args["cursor"], page["nextCursor"]);
+        args["cursor"] = page["nextCursor"].clone();
+    }
+    assert_eq!(
+        text,
+        format!("{}Quoted{}\n", "\"\\\t".repeat(256), "字".repeat(256)).repeat(3)
+    );
+    args["startLine"] = json!(1);
+    assert_eq!(
+        content(&client.tool(json!(7), "read_source", args.clone()))["error"],
+        "invalid_cursor"
+    );
+    args["cursor"] = search["nextCursor"].clone();
+    assert_eq!(
+        content(&client.tool(json!(8), "read_source", args))["error"],
+        "invalid_cursor"
+    );
+    client.close();
 }

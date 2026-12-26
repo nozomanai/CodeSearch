@@ -1,5 +1,5 @@
-use super::{SearchError, SearchRequest};
-use std::hash::{BuildHasher, RandomState};
+use super::SearchError;
+use std::hash::{BuildHasher, Hash, RandomState};
 
 pub(crate) const MAX_CURSOR: usize = 96;
 
@@ -18,7 +18,7 @@ pub(super) struct Cursor {
 pub(crate) struct Cursors(RandomState);
 
 impl Cursors {
-    pub fn binding(&self, request: &SearchRequest, generation: u64) -> u64 {
+    pub fn binding(&self, request: &impl Hash, generation: u64) -> u64 {
         self.0.hash_one((request, generation))
     }
 

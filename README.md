@@ -1,6 +1,6 @@
 # CodeSearch
 
-Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动，通过 MCP 的 `search_source` 返回路径、行号和命中行。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
+Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动。通过 MCP 的 `search_source` 定位命中，再用 [`read_source` 按行读取源码](#按行读取源码)。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
 
 [架构与测试](docs/architecture.md) · [服务实测](research/mcp-results.json) · [早期方案调研](RESEARCH.md)
 
@@ -68,7 +68,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 本机[共享模式实测](research/mcp-shared-results.json)中，主进程建库 4.56 秒，就绪时工作集约 1.78 GiB。此时启动一个新桥接进程到完成 MCP 握手约 15.5 毫秒，该进程工作集约 11.2 MiB。工作集包含可共享内存，不能直接作为新增的物理内存占用。
 
-共享模式拒绝远程管道连接，访问控制使用 [Windows 默认管道权限](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)，没有额外的应用层认证。仅在可信本机上共享。需要隔离时选直接 stdio 模式。无论哪种模式，客户端都能通过查询看到已收录的源码片段，请只配置允许其访问的目录。
+共享模式拒绝远程管道连接，访问控制使用 [Windows 默认管道权限](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)，没有额外的应用层认证。仅在可信本机上共享。需要隔离时选直接 stdio 模式。无论哪种模式，客户端都能分页读取已收录文件的全部内容，请只配置允许其访问的目录。
 
 ### 从源码构建或检查
 
@@ -89,7 +89,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 ## 搜索接口
 
-MCP 只暴露一个只读工具 `search_source`。可以从限定名开始，或者在特定目录按整词查找。以下分别是两次工具调用的 `arguments`。
+调用 `search_source` 时，可以从限定名开始，或者在特定目录按整词查找。以下分别是两次工具调用的 `arguments`。
 
 ~~~json
 {"query":"AActor::BeginPlay(","root":"ue_index","contextLines":1}
@@ -133,6 +133,20 @@ MCP 只暴露一个只读工具 `search_source`。可以从限定名开始，或
 - `updating: true` 表示已知存在待发布的改动或查询时快照已更换。保存后有短暂延迟，刚写入、通知还未送达时也可能查到旧版。`generation` 标识本次读取的快照。
 - `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
 - `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
+
+## 按行读取源码
+
+将搜索结果中的 `root`、`path` 和 `generation` 分别填入 `read_source` 的 `root`、`file` 和 `expectedGeneration`。例如读取命中行及后续 20 行。
+
+~~~json
+{"root":"Game","file":"Source/MyActor.cpp","startLine":42,"endLine":62,"expectedGeneration":1}
+~~~
+
+- `root`、`file`、`startLine`、`endLine` 必填。行号从 1 开始，包含首尾两行。起点越界或文件为空时返回 `invalid_arguments`，终点超出文件时读到末尾。
+- 优先匹配搜索返回的原始路径，两种斜杠均可。没有完全匹配时忽略 ASCII 大小写重试，多个候选返回 `ambiguous`。`not_in_index` 表示当前快照没有该文档。读取不会访问磁盘或改变收录范围。
+- 可选的 `expectedGeneration` 保护同一服务实例内的连续操作。代次已变返回 `stale_generation`，应重新搜索。重启服务或切换索引后也应重新搜索，代次编号可能重复。
+- 返回的 `startLine` 和 `endLine` 为本页实际范围。`text` 保留原有换行并将 CRLF 转为 LF。`eof` 表示到达文件末尾，`hasMore` 表示请求区间尚未读完。续读时原参数不变，另加 `cursor` 为上页的 `nextCursor`，将各页 `text` 直接拼接。
+- 整条工具响应仍限 4 KiB。优先按完整行分页，超长单行按 UTF-8 字符边界拆分。该行的各片段均标 `partialLine: true`，`startByte` 与 `endByte` 是行内从 0 开始、左闭右开的 UTF-8 字节区间，不计换行。
 
 ## 收录范围
 

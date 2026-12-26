@@ -5,7 +5,7 @@ pub mod shared;
 
 use crate::{SearchError, Service, service::SEARCH_TIMEOUT};
 use crossbeam_channel::{Sender, bounded};
-use protocol::{Action, Call, error, failure, tool_result};
+use protocol::{Action, Call, Request, error, failure, tool_result};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -60,7 +60,7 @@ impl<W: Write> Connection<W> {
                 }
                 Ok(())
             }
-            Action::Search(call) => {
+            Action::Call(call) => {
                 let id = call.id.clone();
                 let cancelled = Arc::new(AtomicBool::new(false));
                 {
@@ -81,7 +81,7 @@ impl<W: Write> Connection<W> {
                     .is_err()
                 {
                     self.pending.lock().expect("requests lock").remove(&id);
-                    return self.send(&error(&id, -32000, "Search queue full. Retry shortly."));
+                    return self.send(&error(&id, -32000, "Tool queue full. Retry shortly."));
                 }
                 Ok(())
             }
@@ -96,9 +96,16 @@ impl<W: Write> Connection<W> {
         } = job.call;
         let result = service
             .ok_or(SearchError::Inactive)
-            .and_then(|s| s.search_until(request, &job.cancelled, job.deadline));
+            .and_then(|s| match request {
+                Request::Search(query) => s
+                    .search_until(query, &job.cancelled, job.deadline)
+                    .map(|page| serde_json::to_string(&page)),
+                Request::Read(query) => s
+                    .read_until(query, &job.cancelled, job.deadline)
+                    .map(|page| serde_json::to_string(&page)),
+            });
         let response = match result {
-            Ok(page) => tool_result(&id, modern, serde_json::to_string(&page)?, false),
+            Ok(text) => tool_result(&id, modern, text?, false),
             Err(err) => failure(&id, modern, err),
         };
         self.pending.lock().expect("requests lock").remove(&id);
@@ -179,15 +186,15 @@ mod tests {
     use serde_json::json;
 
     fn request(id: u64) -> Action {
-        Action::Search(Call {
+        Action::Call(Call {
             id: json!(id),
             modern: false,
-            request: SearchRequest::new("unknown"),
+            request: Request::Search(SearchRequest::new("unknown")),
         })
     }
 
     #[test]
-    fn cancellation_and_expired_queue_jobs_never_look_like_zero_matches() {
+    fn cancellation_and_expired_queue_jobs_apply_to_both_tools() {
         let dir = tempfile::tempdir().unwrap();
         let service = Service::start(
             Config::new(vec![dir.path().into()], vec![])
@@ -197,27 +204,42 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let conn = Connection {
-            output: Mutex::new(Vec::new()),
-            pending: Mutex::new(HashMap::new()),
-        };
-        let (tx, rx) = bounded(1);
-        conn.handle(request(7), &tx).unwrap();
-        conn.handle(Action::Cancel(json!(7)), &tx).unwrap();
-        conn.execute(Some(&service), rx.recv().unwrap()).unwrap();
-        assert!(conn.output.lock().unwrap().is_empty());
-        assert!(conn.pending.lock().unwrap().is_empty());
+        for (name, args) in [
+            ("search_source", json!({"query":"unknown"})),
+            (
+                "read_source",
+                json!({"root":service.roots()[0].name, "file":"test.cpp", "startLine":1, "endLine":2}),
+            ),
+        ] {
+            let call = |id: u64| {
+                protocol::dispatch(
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                       "params":{"name":name,"arguments":args}}),
+                    service.roots(),
+                )
+            };
+            let conn = Connection {
+                output: Mutex::new(Vec::new()),
+                pending: Mutex::new(HashMap::new()),
+            };
+            let (tx, rx) = bounded(1);
+            conn.handle(call(7), &tx).unwrap();
+            conn.handle(Action::Cancel(json!(7)), &tx).unwrap();
+            conn.execute(Some(&service), rx.recv().unwrap()).unwrap();
+            assert!(conn.output.lock().unwrap().is_empty());
+            assert!(conn.pending.lock().unwrap().is_empty());
 
-        conn.handle(request(8), &tx).unwrap();
-        let mut job = rx.recv().unwrap();
-        job.deadline = Instant::now();
-        conn.execute(Some(&service), job).unwrap();
-        let reply: Value = serde_json::from_slice(&conn.output.lock().unwrap()).unwrap();
-        assert_eq!(reply["id"], 8);
-        assert_eq!(reply["result"]["isError"], true);
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        let details: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(details["error"], "timeout");
+            conn.handle(call(8), &tx).unwrap();
+            let mut job = rx.recv().unwrap();
+            job.deadline = Instant::now();
+            conn.execute(Some(&service), job).unwrap();
+            let reply: Value = serde_json::from_slice(&conn.output.lock().unwrap()).unwrap();
+            assert_eq!(reply["id"], 8);
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let details: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(details["error"], "timeout");
+        }
     }
 
     #[test]

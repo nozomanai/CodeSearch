@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 // Leave room in 4096 bytes for the JSON-RPC envelope, id and server metadata.
 pub(crate) const TEXT_BUDGET: usize = 3500;
-const BOOKMARK_RESERVE: usize = 144;
+pub(super) const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ pub(super) struct PageBuilder {
     limit: usize,
 }
 
-fn wire_bytes(item: &impl Serialize) -> usize {
+pub(super) fn wire_bytes(item: &impl Serialize) -> usize {
     let json = serde_json::to_string(item).expect("serializing search result");
     serde_json::to_vec(&json)
         .expect("serializing a string")

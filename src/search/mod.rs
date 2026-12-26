@@ -2,6 +2,7 @@
 pub(crate) mod cursor;
 mod lines;
 mod page;
+pub(crate) mod read;
 
 use crate::{
     config::{Config, pattern_matcher},
@@ -99,9 +100,7 @@ impl SearchRequest {
             .into_iter()
             .flatten()
         {
-            if p.trim().is_empty() || p.len() > MAX_PATH || p.contains(['\r', '\n', '\0']) {
-                return Err(SearchError::Invalid("invalid path or root name"));
-            }
+            validate_path(p)?;
         }
         if self
             .cursor
@@ -114,13 +113,38 @@ impl SearchRequest {
     }
 }
 
+fn validate_path(p: &str) -> Result<(), SearchError> {
+    if p.trim().is_empty() || p.len() > MAX_PATH || p.contains(['\r', '\n', '\0']) {
+        return Err(SearchError::Invalid("invalid path or root name"));
+    }
+    Ok(())
+}
+
+fn root_id(config: &Config, name: &str) -> Result<usize, SearchError> {
+    config
+        .roots
+        .iter()
+        .position(|r| r.name.eq_ignore_ascii_case(name))
+        .ok_or(SearchError::Invalid(
+            "unknown root; see tools/list for configured root names",
+        ))
+}
+
 #[derive(Debug, Error)]
 pub enum SearchError {
     #[error("{0}")]
     Invalid(&'static str),
     #[error("Invalid or stale cursor. Restart with the same arguments and no cursor.")]
     Cursor,
-    #[error("Search cancelled.")]
+    #[error(
+        "File is not in this index snapshot. Check the root and path returned by search_source."
+    )]
+    NotIndexed,
+    #[error("Ambiguous file name. Use the exact spelling returned by search_source.")]
+    Ambiguous,
+    #[error("Index generation changed. Search again before reading.")]
+    StaleGeneration,
+    #[error("Request cancelled.")]
     Cancelled,
     #[error(
         "Search timed out. Narrow the root, filePattern or query and retry. No complete result was produced."
@@ -164,15 +188,7 @@ impl Scope {
         let root = request
             .root
             .as_ref()
-            .map(|name| {
-                config
-                    .roots
-                    .iter()
-                    .position(|r| r.name.eq_ignore_ascii_case(name))
-                    .ok_or(SearchError::Invalid(
-                        "unknown root; see tools/list for configured root names",
-                    ))
-            })
+            .map(|name| root_id(config, name))
             .transpose()?;
         let file = request.file.as_ref().map(|s| s.replace('\\', "/"));
         let glob = request

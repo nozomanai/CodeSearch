@@ -7,7 +7,11 @@ pub(crate) use progress::Progress;
 use crate::{
     Config, IndexStats, RootStats, SearchError, SearchRequest,
     index::Snapshot,
-    search::{self, Budget, Page, cursor::Cursors},
+    search::{
+        self, Budget, Page,
+        cursor::Cursors,
+        read::{self, ReadPage, ReadRequest},
+    },
     source::Catalog,
 };
 use anyhow::{Context, Result};
@@ -188,16 +192,45 @@ impl Service {
         };
         budget.check()?;
         request.validate()?;
-        let wait = INITIAL_WAIT.min(deadline.saturating_duration_since(Instant::now()));
-        let snapshot = self.publication.acquire(wait)?;
-        let mut page = search::run(&snapshot, &self.config, &self.cursors, request, &budget)?;
-        if self.config.watch {
-            let current = self.publication.acquire(Duration::ZERO)?;
-            page.updating = !Arc::ptr_eq(&current, &snapshot)
-                || self.publication.pending.load(Ordering::Acquire) != 0;
-        }
-        budget.check()?;
+        let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
+            search::run(snapshot, &self.config, &self.cursors, request, budget)
+        })?;
+        page.updating = updating;
         Ok(page)
+    }
+
+    pub(crate) fn read_until(
+        &self,
+        request: ReadRequest,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<ReadPage, SearchError> {
+        let budget = Budget {
+            cancelled,
+            deadline,
+        };
+        budget.check()?;
+        request.validate()?;
+        let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
+            read::run(snapshot, &self.config, &self.cursors, request, budget)
+        })?;
+        page.updating = updating;
+        Ok(page)
+    }
+
+    fn with_snapshot<T>(
+        &self,
+        budget: &Budget<'_>,
+        run: impl FnOnce(&Snapshot, &Budget<'_>) -> Result<T, SearchError>,
+    ) -> Result<(T, bool), SearchError> {
+        let wait = INITIAL_WAIT.min(budget.deadline.saturating_duration_since(Instant::now()));
+        let snapshot = self.publication.acquire(wait)?;
+        let page = run(&snapshot, budget)?;
+        let updating = self.config.watch
+            && (!Arc::ptr_eq(&self.publication.acquire(Duration::ZERO)?, &snapshot)
+                || self.publication.pending.load(Ordering::Acquire) != 0);
+        budget.check()?;
+        Ok((page, updating))
     }
 }
 

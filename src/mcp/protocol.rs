@@ -2,7 +2,8 @@
 use crate::{Root, SearchError, SearchRequest, search};
 use serde_json::{Value, json};
 
-const TOOL: &str = "search_source";
+const SEARCH: &str = "search_source";
+const READ: &str = "read_source";
 const MODERN: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -18,12 +19,13 @@ fn versions() -> Vec<&'static str> {
         .collect()
 }
 
-fn definition(roots: &[Root]) -> Value {
+fn definitions(roots: &[Root]) -> Value {
     let names: Vec<_> = roots.iter().map(|r| &r.name).collect();
-    let mut definition = json!({
-        "name": TOOL,
-        "description": "Search source lines for literal text, including comments and strings. Prefer qualified names or narrow the path. Results are JSON grouped by root and relative path with 1-based lines and UTF-8 byte columns. If updating is true, retry after edits settle. If hasMore is true, repeat the arguments plus cursor=nextCursor. No regex or semantic resolution. Check coverage for skipped or lossy files.",
-        "annotations": { "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false },
+    let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
+    let search = json!({
+        "name": SEARCH,
+        "description": "Search source lines for literal text, including comments and strings. Prefer qualified names or narrow the path. Results are JSON grouped by root and relative path with 1-based lines and UTF-8 byte columns. Use read_source for full lines or larger ranges. If updating is true, retry after edits settle. If hasMore is true, repeat the arguments plus cursor=nextCursor. No regex or semantic resolution. Check coverage for skipped or lossy files.",
+        "annotations": annotations,
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["query"],
             "properties":{
@@ -48,25 +50,48 @@ fn definition(roots: &[Root]) -> Value {
             }
         }
     });
-    // An idle desktop owner still accepts MCP handshakes. JSON Schema does
-    // not allow an empty enum, and no directories are searchable yet.
+    let read = json!({
+        "name": READ,
+        "description": "Read an inclusive range of 1-based lines from indexed source. Use root, path (as file) and generation (as expectedGeneration) from search_source. Concatenate text verbatim (LF). If hasMore, repeat with cursor=nextCursor. Only oversized lines are split, with zero-based UTF-8 byte offsets [startByte,endByte).",
+        "annotations": annotations,
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["root","file","startLine","endLine"],
+            "properties":{
+                "root":{"type":"string","enum":names},
+                "file":{"type":"string","minLength":1,"maxLength":search::MAX_PATH},
+                "startLine":{"type":"integer","minimum":1},
+                "endLine":{"type":"integer","minimum":1},
+                "expectedGeneration":{"type":"integer","minimum":1},
+                "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR}
+            }
+        }
+    });
+    let mut tools = vec![search, read];
     if roots.is_empty() {
-        definition["inputSchema"]["properties"]["root"] = json!({"type":"string"});
+        // An idle desktop owner still accepts handshakes. Empty enums are invalid.
+        for tool in &mut tools {
+            tool["inputSchema"]["properties"]["root"] = json!({"type":"string"});
+        }
     }
-    definition
+    Value::Array(tools)
+}
+
+pub(super) enum Request {
+    Search(SearchRequest),
+    Read(search::read::ReadRequest),
 }
 
 pub(super) struct Call {
     pub id: Value,
     pub modern: bool,
-    pub request: SearchRequest,
+    pub request: Request,
 }
 
 pub(super) enum Action {
     Ignore,
     Cancel(Value),
     Reply(Value),
-    Search(Call),
+    Call(Call),
 }
 
 pub(super) fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -93,6 +118,9 @@ pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
     let code = match err {
         SearchError::Building => "indexing",
         SearchError::Timeout => "timeout",
+        SearchError::NotIndexed => "not_in_index",
+        SearchError::Ambiguous => "ambiguous",
+        SearchError::StaleGeneration => "stale_generation",
         SearchError::Cursor => "invalid_cursor",
         SearchError::Invalid(_) => "invalid_arguments",
         SearchError::Unavailable | SearchError::Inactive => "unavailable",
@@ -153,13 +181,15 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
         }
         "server/discover" => json!({"supportedVersions":versions(),"capabilities":{"tools":{}}}),
         "ping" => json!({}),
-        "tools/list" => json!({"tools":[definition(roots)]}),
+        "tools/list" => json!({"tools":definitions(roots)}),
         "tools/call" => {
-            if params["name"].as_str() != Some(TOOL) {
-                return Action::Reply(error(&id, -32602, "Unknown tool; use search_source"));
-            }
             let args = input["params"]["arguments"].take();
-            let request: SearchRequest = match serde_json::from_value(args) {
+            let parsed = match input["params"]["name"].as_str() {
+                Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
+                Some(READ) => serde_json::from_value(args).map(Request::Read),
+                _ => return Action::Reply(error(&id, -32602, "Unknown tool; see tools/list")),
+            };
+            let request = match parsed {
                 Ok(q) => q,
                 Err(err) => {
                     let mut text = err.to_string();
@@ -172,7 +202,7 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
                     ));
                 }
             };
-            return Action::Search(Call {
+            return Action::Call(Call {
                 id,
                 modern,
                 request,
