@@ -4,12 +4,14 @@ use crate::{
     canvas::{Align::*, Canvas, Font::*, Rect, rect},
     icons::Icon,
     model::{self, Controller, Directory},
+    probe::{Call, Field, Output, Probe},
 };
 use codesearch::{IndexStatus, mcp::shared::MAX_CLIENTS};
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 mod details;
 mod overview;
+mod search;
 
 const BG: u32 = 0xf5f7fb;
 const WHITE: u32 = 0xffffff;
@@ -38,6 +40,7 @@ pub enum Page {
     Index,
     Resources,
     Connection,
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +71,16 @@ pub enum Action {
     Next,
     Format(bool),
     CopyConfig,
+    Edit(Field),
+    CaseSensitive,
+    WholeWord,
+    RootMenu,
+    PathMenu,
+    ProtocolMenu,
+    Test(Call),
+    ResetTest,
+    Output(Output),
+    CopyOutput,
     Problem,
 }
 
@@ -92,6 +105,8 @@ pub struct View {
     pub first: usize,
     pub page_size: usize,
     pub toml: bool,
+    pub probe: Probe,
+    pub focus: Option<Field>,
     pub hover: Option<Action>,
     pub notice: Option<(String, Instant)>,
     pub history: VecDeque<(Instant, Memory)>,
@@ -116,6 +131,7 @@ impl View {
 
     pub fn select(&mut self, page: Page) {
         self.page = page;
+        self.focus = (page == Page::Search).then_some(Field::Query);
         self.hover = None;
     }
 
@@ -143,6 +159,7 @@ impl View {
             Page::Index => scene.overview(),
             Page::Resources => scene.resources(),
             Page::Connection => scene.connection(),
+            Page::Search => scene.search(),
         }
         scene.footer();
         scene.targets
@@ -205,12 +222,13 @@ impl Scene<'_, '_> {
         self.c.text(rect(left + 44., 0., 125., HEAD), "CodeSearch", Number(21), INK, Left);
         let compact = self.w < 870.;
         let start = left + if compact { 182. } else { 214. };
-        let step = if compact { 111. } else { 128. };
+        let step = ((self.w - left - 133. - start) / 4.).min(128.);
         self.c.fill(rect(start - 16., 22., 1., 24.), 0., BORDER);
         for (i, (page, icon, title)) in [
             (Page::Index, Icon::Grid, "索引管理"),
             (Page::Resources, Icon::Pulse, "资源监控"),
             (Page::Connection, Icon::Link, "MCP 连接"),
+            (Page::Search, Icon::Search, "搜索测试"),
         ].into_iter().enumerate() {
             let x = start + i as f32 * step;
             let area = rect(x, 10., step - 4., HEAD - 20.);

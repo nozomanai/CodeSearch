@@ -9,6 +9,8 @@ mod logo;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
+mod probe;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 mod view;

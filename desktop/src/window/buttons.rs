@@ -1,4 +1,4 @@
-//! A normal Win32 button for each visible command and directory. Screen
+//! Native controls for each visible command, directory and text field. Screen
 //! readers get real control names, and native button behavior handles capture,
 //! pressed state, Space, focus and accessibility invocations.
 use super::*;
@@ -9,41 +9,81 @@ pub(super) struct Buttons {
     targets: Vec<Target>,
     scale: f32,
     keyboard: bool,
+    fonts: Option<edits::Fonts>,
+}
+
+fn field(target: &Target) -> Option<Field> {
+    if let Action::Edit(field) = target.action { Some(field) } else { None }
 }
 
 impl Buttons {
-    pub fn update(&mut self, hwnd: HWND, scale: f32, targets: Vec<Target>) -> Result<()> {
-        if self.targets == targets && self.scale == scale { return Ok(()); }
+    pub fn update(&mut self, hwnd: HWND, scale: f32, targets: Vec<Target>, focus: Option<Field>) -> Result<()> {
+        let new_fonts = (self.scale != scale || self.fonts.is_none())
+            .then(|| edits::Fonts::new(scale));
         // SAFETY: all control handles belong to the current thread. Native
         // BUTTON windows copy captions, and are owned by their parent.
         unsafe {
-            while self.handles.len() > targets.len() {
+            // A reused BUTTON can change its command, but cannot become an EDIT.
+            let keep = self.targets.iter().zip(&targets)
+                .take_while(|(old, new)| field(old) == field(new)).count();
+            while self.handles.len() > keep {
                 let _ = DestroyWindow(self.handles.pop().unwrap());
             }
             for (i, target) in targets.iter().enumerate() {
                 let r = target.area.pixels(scale);
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
                 if let Some(&button) = self.handles.get(i) {
-                    if self.targets.get(i).is_none_or(|old| old.label != target.label) {
+                    // Preserve the caret, selection and undo stack on EN_CHANGE.
+                    if self.targets[i].label != target.label
+                        && (field(target).is_none() || edits::text(button) != target.label) {
                         SetWindowTextW(button, &HSTRING::from(&target.label))?;
                     }
                     if self.scale != scale || self.targets.get(i).is_none_or(|old| old.area != target.area) {
+                        let redraw = if field(target).is_some() { SET_WINDOW_POS_FLAGS::default() } else { SWP_NOREDRAW };
                         SetWindowPos(button, None, r.left, r.top, w, h,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW)?;
+                            SWP_NOZORDER | SWP_NOACTIVATE | redraw)?;
                     }
                 } else {
                     let id = HMENU(std::ptr::without_provenance_mut(i + 1));
-                    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-                    let button = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("BUTTON"),
-                        &HSTRING::from(&target.label), style, r.left, r.top, w, h,
-                        Some(hwnd), Some(id), None, None)?;
+                    let button = if let Some(field) = field(target) {
+                        edits::create(hwnd, id, r, field, &target.label)?
+                    } else {
+                        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+                        CreateWindowExW(WINDOW_EX_STYLE::default(), w!("BUTTON"),
+                            &HSTRING::from(&target.label), style, r.left, r.top, w, h,
+                            Some(hwnd), Some(id), None, None)?
+                    };
                     self.handles.push(button);
+                }
+                if let Some(field) = field(target) {
+                    if (i >= keep || new_fonts.is_some())
+                        && let Some(fonts) = new_fonts.as_ref().or(self.fonts.as_ref()) {
+                        fonts.apply(self.handles[i], field);
+                    }
+                    if focus == Some(field) && GetFocus() != self.handles[i] {
+                        let _ = SetFocus(Some(self.handles[i]));
+                    }
                 }
             }
         }
+        if new_fonts.is_some() { self.fonts = new_fonts; }
         self.scale = scale;
         self.targets = targets;
         Ok(())
+    }
+
+    pub fn copy_background(&self, surface: &Surface, dc: HDC, region: RECT) {
+        // SAFETY: keep native edit contents, scrollbars and selection intact
+        // during periodic parent repaints. Restore the caller's clipping region.
+        unsafe {
+            let saved = SaveDC(dc);
+            for target in self.targets.iter().filter(|t| field(t).is_some()) {
+                let r = target.area.pixels(self.scale);
+                ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+            }
+            surface.copy_to(dc, region, region.left, region.top);
+            let _ = RestoreDC(dc, saved);
+        }
     }
 
     pub fn action(&self, hwnd: HWND) -> Option<Action> {
@@ -89,7 +129,7 @@ pub(super) fn preprocess(hwnd: HWND, msg: &MSG) -> bool {
     match msg.message {
         WM_MOUSEMOVE | WM_MOUSELEAVE => {
             let changed = access(|app| {
-                let current = app.buttons.action(msg.hwnd);
+                let current = app.buttons.action(msg.hwnd).filter(|a| !matches!(a, Action::Edit(_)));
                 let hover = if msg.message == WM_MOUSELEAVE {
                     if app.view.hover != current { return false; }
                     None
@@ -122,14 +162,24 @@ pub(super) fn preprocess(hwnd: HWND, msg: &MSG) -> bool {
                     }
                     return true;
                 }
-                VK_RETURN => access(|app| app.buttons.action(msg.hwnd)).flatten(),
+                VK_RETURN => match access(|app| app.buttons.action(msg.hwnd)).flatten() {
+                    Some(Action::Edit(Field::Output)) => None,
+                    Some(Action::Edit(_)) => Some(Action::Test(Call::Search)),
+                    other => other,
+                },
+                VK_A if down(VK_CONTROL) && matches!(access(|a| a.buttons.action(msg.hwnd)), Some(Some(Action::Edit(_)))) => {
+                    edits::select_all(msg.hwnd);
+                    return true;
+                }
                 VK_O if down(VK_CONTROL) => Some(Action::Pick(down(VK_SHIFT))),
                 VK_1 if down(VK_CONTROL) => Some(Action::Page(Page::Index)),
                 VK_2 if down(VK_CONTROL) => Some(Action::Page(Page::Resources)),
                 VK_3 if down(VK_CONTROL) => Some(Action::Page(Page::Connection)),
+                VK_4 if down(VK_CONTROL) => Some(Action::Page(Page::Search)),
                 VK_F5 => Some(Action::Rebuild),
-                VK_PRIOR => Some(Action::Previous),
-                VK_NEXT => Some(Action::Next),
+                VK_PRIOR | VK_NEXT if access(|a| a.view.page) == Some(Page::Index) => {
+                    Some(if key == VK_PRIOR { Action::Previous } else { Action::Next })
+                }
                 VK_ESCAPE => {
                     hide(hwnd);
                     return true;

@@ -12,7 +12,7 @@ use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
 pub use page::{FileHits, Line, Page};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -26,7 +26,7 @@ pub const MAX_CONTEXT: usize = 3;
 pub const MAX_QUERY: usize = 256;
 pub const MAX_PATH: usize = 1024;
 
-#[derive(Debug, Clone, Deserialize, Hash)]
+#[derive(Debug, Clone, Deserialize, Serialize, Hash)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchRequest {
     pub query: String,
@@ -34,14 +34,19 @@ pub struct SearchRequest {
     pub case_sensitive: bool,
     #[serde(default)]
     pub whole_word: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_pattern: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub per_file: Option<usize>,
     #[serde(default)]
     pub context_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
 

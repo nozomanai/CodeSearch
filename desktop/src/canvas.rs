@@ -41,7 +41,7 @@ pub enum Font {
 }
 
 impl Font {
-    fn create(self, scale: f32) -> HFONT {
+    pub fn create(self, scale: f32) -> HFONT {
         let (size, weight, face) = match self {
             Self::Ui(n) => (n, 400, w!("Microsoft YaHei UI")),
             Self::Bold(n) => (n, 700, w!("Microsoft YaHei UI")),

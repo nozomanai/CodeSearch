@@ -1,5 +1,5 @@
 use super::*;
-use crate::{model, view::Filter};
+use crate::{model, probe::METHODS, view::Filter};
 
 pub(super) fn run(hwnd: HWND, action: Action) {
     if let Err(error) = dispatch(hwnd, action) {
@@ -34,6 +34,58 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
             let toml = access(|app| app.view.toml).unwrap_or_default();
             copy(&model::client_config(toml), "客户端配置已复制")?;
         }
+        Action::Edit(_) => {}
+        Action::RootMenu => {
+            let names = access(|app| {
+                let c = &app.view.controller;
+                c.directories().iter().filter(|d| d.root.is_some() && c.running())
+                    .map(|d| c.name(d)).collect::<Vec<_>>()
+            }).unwrap_or_default();
+            let mut labels = vec!["全部目录".to_owned()];
+            labels.extend(names.iter().map(|s| s.replace('&', "&&")));
+            if let Some(index) = choose(hwnd, anchor, &labels)? {
+                edit(|v| {
+                    v.probe.changed();
+                    v.probe.form.root = index.checked_sub(1).map(|i| names[i].clone());
+                });
+            }
+        }
+        Action::PathMenu => {
+            let labels = ["通配路径   filePattern   ·   Source/**/*.cpp".into(), "指定文件   file   ·   Source/Game.cpp".into()];
+            if let Some(index) = choose(hwnd, anchor, &labels)? {
+                edit(|v| {
+                    v.probe.changed();
+                    v.probe.form.exact = index == 1;
+                    v.focus = Some(Field::Path);
+                });
+            }
+        }
+        Action::CaseSensitive | Action::WholeWord => edit(|v| {
+            v.probe.changed();
+            let f = &mut v.probe.form;
+            if action == Action::CaseSensitive { f.case_sensitive ^= true; } else { f.whole_word ^= true; }
+        }),
+        Action::ProtocolMenu => {
+            if access(|app| app.view.probe.busy() || app.view.controller.busy()) == Some(true) {
+                edit(|v| v.notice("请等待当前操作完成后再测试"));
+                return Ok(());
+            }
+            let labels: Vec<_> = METHODS.iter().map(|(m, title)| format!("{title}    {m}")).collect();
+            if let Some(index) = choose(hwnd, anchor, &labels)? {
+                test(Call::Protocol(METHODS[index].0));
+            }
+        }
+        Action::Test(call) => test(call),
+        Action::ResetTest => edit(|v| {
+            v.probe = Default::default();
+            v.focus = Some(Field::Query);
+        }),
+        Action::Output(output) => edit(|v| v.probe.output = output),
+        Action::CopyOutput => {
+            if let Some(text) = access(|app| app.view.probe.text().to_owned()) {
+                copy(&text, "已复制当前内容")?;
+            }
+        }
         Action::Problem => {
             if let Some(error) = access(|app| app.view.controller.problem().map(String::from)).flatten() {
                 anyhow::bail!("{error}");
@@ -41,6 +93,22 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn test(call: Call) {
+    access(|app| {
+        if app.view.controller.busy() || app.view.probe.busy() { return; }
+        app.view.probe.start(app.view.controller.host(), call);
+        app.view.hover = None;
+        app.schedule();
+        app.invalidate();
+    });
+}
+
+fn choose(hwnd: HWND, anchor: Option<POINT>, labels: &[String]) -> Result<Option<usize>> {
+    let entries: Vec<_> = labels.iter().enumerate().map(|(i, s)| (i + 1, s.as_str())).collect();
+    let choice = shell::popup(hwnd, anchor, &entries)?;
+    Ok((choice as usize).checked_sub(1).filter(|&i| i < labels.len()))
 }
 
 fn copy(text: &str, notice: &str) -> Result<()> {
@@ -62,6 +130,8 @@ pub(super) fn submit(change: Change) -> Result<()> {
     access(|app| -> Result<()> {
         let reset = matches!(change, Change::Add(..) | Change::SwitchType(_));
         app.view.controller.submit(change)?;
+        app.view.probe.changed();
+        app.view.probe.form.root = None;
         if reset {
             app.view.select(Page::Index);
             app.view.filter = Filter::All;

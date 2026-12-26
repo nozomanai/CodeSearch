@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     runtime::{Builder, Runtime},
     sync::Semaphore,
@@ -32,6 +33,7 @@ fn runtime() -> io::Result<Runtime> {
     Builder::new_multi_thread()
         .worker_threads(1)
         .enable_io()
+        .enable_time()
         .build()
 }
 
@@ -49,6 +51,7 @@ type Current = Arc<Mutex<Option<Arc<Service>>>>;
 /// A running endpoint whose directory set can be replaced without dropping
 /// connected bridges. Idle clients never retain old services or snapshots.
 pub struct LocalHost {
+    addr: String,
     current: Current,
     slots: Arc<Semaphore>,
     task: tokio::task::JoinHandle<io::Result<()>>,
@@ -74,13 +77,14 @@ impl LocalHost {
         let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
         let current = Current::default();
         let task = rt.spawn(listen(
-            addr,
+            addr.clone(),
             options,
             listener,
             Arc::clone(&current),
             Arc::clone(&slots),
         ));
         Ok(Self {
+            addr,
             current,
             slots,
             task,
@@ -99,6 +103,51 @@ impl LocalHost {
 
     pub fn is_running(&self) -> bool {
         !self.task.is_finished()
+    }
+
+    /// One diagnostic RPC through this host's actual listener, using a temporary
+    /// client slot. The caller must run this blocking operation off the UI thread.
+    pub fn request(&self, request: &serde_json::Value) -> Result<serde_json::Value> {
+        ensure!(self.is_running(), "MCP listener stopped");
+        ensure!(request.get("id").is_some(), "expected a request with an id");
+        let mut bytes = serde_json::to_vec(request)?;
+        ensure!(bytes.len() < super::MAX_FRAME, "request exceeds 1 MiB");
+        bytes.push(b'\n');
+        let exchange = async {
+            let mut pipe = loop {
+                match ClientOptions::new().open(&self.addr) {
+                    Ok(pipe) => break pipe,
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            pipe.write_all(&bytes).await?;
+            let mut reply = Vec::new();
+            tokio::io::BufReader::new(pipe)
+                .take(super::MAX_FRAME as u64)
+                .read_until(b'\n', &mut reply)
+                .await?;
+            ensure!(
+                reply.last() == Some(&b'\n'),
+                "missing or oversized MCP response"
+            );
+            let response: serde_json::Value = serde_json::from_slice(&reply)?;
+            ensure!(
+                response["id"] == request["id"],
+                "unexpected MCP response id"
+            );
+            Ok(response)
+        };
+        self.runtime
+            .as_ref()
+            .expect("running host")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), exchange)
+                    .await
+                    .context("MCP pipe timed out")?
+            })
     }
 
     fn wait(mut self) -> Result<()> {

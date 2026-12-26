@@ -1,9 +1,13 @@
 mod actions;
 mod buttons;
+mod edits;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     canvas::Surface,
     model::Change,
+    probe::{Call, Field},
     shell,
     view::{Action, Page, Target, View},
 };
@@ -72,6 +76,8 @@ impl Panel {
             100
         } else if !self.visible() {
             0
+        } else if self.view.probe.busy() {
+            30
         } else if matches!(ctrl.status, Some(IndexStatus::Scanning { .. } | IndexStatus::Reading { .. } | IndexStatus::Building { .. })) {
             250
         } else { 1000 };
@@ -90,6 +96,7 @@ impl Panel {
 
     fn tick(&mut self) -> Option<anyhow::Error> {
         if let Err(e) = self.view.controller.refresh() { self.deferred_error = Some(e); }
+        self.view.probe.poll();
         self.schedule();
         if !self.visible() {
             self.frame = None;
@@ -119,11 +126,11 @@ impl Panel {
         let frame = self.frame.as_mut().expect("created surface");
         if self.dirty {
             let targets = frame.draw(|c| self.view.render(c));
-            self.buttons.update(self.hwnd, scale, targets)?;
+            self.buttons.update(self.hwnd, scale, targets, self.view.focus)?;
             self.dirty = false;
         }
         let region = damage.unwrap_or(r);
-        frame.copy_to(dc, region, region.left, region.top);
+        self.buttons.copy_background(frame, dc, region);
         Ok(())
     }
 }
@@ -198,7 +205,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 });
                 return LRESULT(1);
             }
-            WM_SETCURSOR if wp.0 != hwnd.0 as usize && (lp.0 as u32 & 0xffff) == HTCLIENT => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let dc = HDC(wp.0 as _);
+                SetTextColor(dc, COLORREF(0x3b2216));
+                SetBkColor(dc, COLORREF(0xffffff));
+                return LRESULT(GetStockObject(WHITE_BRUSH).0 as isize);
+            }
+            WM_SETCURSOR if wp.0 != hwnd.0 as usize && (lp.0 as u32 & 0xffff) == HTCLIENT
+                && !matches!(access(|a| a.buttons.action(HWND(wp.0 as _))), Some(Some(Action::Edit(_)))) => {
                 if let Ok(cursor) = LoadCursorW(None, IDC_HAND) {
                     SetCursor(Some(cursor));
                     return LRESULT(1);
@@ -209,6 +223,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                     actions::run(hwnd, action);
                 }
             }
+            WM_COMMAND if lp.0 != 0 => edits::notify(HWND(lp.0 as _), (wp.0 >> 16) as u32),
             WM_CONTEXTMENU => {
                 if let Some(action @ Action::Row(_)) = access(|a| a.buttons.action(HWND(wp.0 as _))).flatten() {
                     actions::run(hwnd, action);

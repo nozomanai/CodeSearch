@@ -1,0 +1,153 @@
+use super::*;
+use crate::{model::Controller, probe::Output};
+use std::{
+    fs, thread,
+    time::{Duration, Instant},
+};
+
+// Drive real child controls in an invisible test window. Never touch the user's
+// single-instance mutex, desktop pipe, tray icon or saved panel configuration.
+#[test]
+fn search_fields_enter_paging_and_json_views() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Game");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("角色.cpp"),
+        "void Tick() {\n    Player.Tick();\n}\n",
+    )?;
+    let view = View {
+        controller: Controller::with_test_directory(&root)?,
+        ..View::default()
+    };
+    // SAFETY: all handles are owned by this test thread, never shown or shared.
+    let hwnd = unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: instance,
+            lpszClassName: w!("CodeSearch.Test.Panel"),
+            lpfnWndProc: Some(procedure),
+            ..Default::default()
+        };
+        ensure!(RegisterClassExW(&class) != 0);
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class.lpszClassName,
+            w!("test"),
+            WS_POPUP,
+            0,
+            0,
+            1050,
+            690,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?
+    };
+    PANEL.with(|cell| {
+        cell.replace(Some(Panel {
+            hwnd,
+            icon: HICON::default(),
+            view,
+            buttons: Buttons::default(),
+            frame: None,
+            dirty: true,
+            interval: 0,
+            deferred_error: None,
+        }))
+    });
+    let draw = |w, h, scale| {
+        access(|app| -> Result<Vec<Target>> {
+            let mut frame = Surface::new(w, h, scale)?;
+            let targets = frame.draw(|c| app.view.render(c));
+            for t in &targets {
+                let r = t.area.pixels(scale);
+                assert!(
+                    r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h,
+                    "{:?}",
+                    t.action
+                );
+            }
+            app.buttons
+                .update(hwnd, scale, targets.clone(), app.view.focus)?;
+            app.frame = Some(frame);
+            Ok(targets)
+        })
+        .unwrap()
+    };
+    let control = |targets: &[Target], action| {
+        let i = targets.iter().position(|t| t.action == action).unwrap();
+        // SAFETY: Buttons assigns 1-based IDs in display order.
+        unsafe { GetDlgItem(Some(hwnd), i as i32 + 1).unwrap() }
+    };
+    let click = |button| {
+        // SAFETY: the button is a child of the test window.
+        unsafe {
+            SendMessageW(button, BM_CLICK, None, None);
+        }
+    };
+    let wait = || {
+        let start = Instant::now();
+        while access(|a| a.view.probe.busy()) == Some(true) {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            thread::sleep(Duration::from_millis(5));
+            access(|a| a.view.probe.poll());
+        }
+    };
+    let targets = draw(760, 540, 1.)?;
+    click(control(&targets, Action::Page(Page::Search)));
+    let targets = draw(760, 540, 1.)?;
+    let query = control(&targets, Action::Edit(Field::Query));
+    // SAFETY: SetWindowText copies each string and sends EN_CHANGE synchronously.
+    unsafe {
+        SetWindowTextW(query, w!("Tick"))?;
+        SetWindowTextW(control(&targets, Action::Edit(Field::Limit)), w!("1"))?;
+        SetWindowTextW(control(&targets, Action::Edit(Field::Context)), w!("1"))?;
+    }
+    let enter = MSG {
+        hwnd: query,
+        message: WM_KEYDOWN,
+        wParam: WPARAM(VK_RETURN.0 as usize),
+        ..Default::default()
+    };
+    assert!(buttons::preprocess(hwnd, &enter));
+    wait();
+    let targets = draw(760, 540, 1.)?;
+    let output = control(&targets, Action::Edit(Field::Output));
+    assert!(edits::text(output).contains("1:6"));
+    click(control(&targets, Action::Test(Call::Next)));
+    wait();
+    let targets = draw(1575, 1035, 1.5)?;
+    assert!(edits::text(control(&targets, Action::Edit(Field::Output))).contains("2:12"));
+    assert!(!edits::text(control(&targets, Action::Edit(Field::Cursor))).is_empty());
+    for (tab, key) in [
+        (Output::Request, "search_source"),
+        (Output::Response, "returnedMatches"),
+    ] {
+        click(control(&targets, Action::Output(tab)));
+        let targets = draw(1050, 690, 1.)?;
+        assert!(edits::text(control(&targets, Action::Edit(Field::Output))).contains(key));
+    }
+    click(control(&targets, Action::ResetTest));
+    let targets = draw(760, 540, 1.)?;
+    assert!(edits::text(control(&targets, Action::Edit(Field::Query))).is_empty());
+    assert!(
+        !targets
+            .iter()
+            .any(|t| t.action == Action::Edit(Field::Output))
+    );
+    click(control(&targets, Action::Page(Page::Index)));
+    assert!(
+        !draw(760, 540, 1.)?
+            .iter()
+            .any(|t| matches!(t.action, Action::Edit(_)))
+    );
+    PANEL.with(|cell| cell.take());
+    // SAFETY: all child windows belong to this thread and are destroyed with hwnd.
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}

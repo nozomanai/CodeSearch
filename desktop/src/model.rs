@@ -185,6 +185,16 @@ pub struct Controller {
 }
 
 impl Controller {
+    #[cfg(test)]
+    pub fn with_test_directory(path: &Path) -> Result<Self> {
+        let pipe = format!("panel-ui-test-{}", std::process::id());
+        let session = Session::default().apply(&path.join("test.json"), &pipe, Change::Add(vec![path.into()], false))?;
+        session.service.as_ref().context("test index")?.wait_ready(std::time::Duration::from_secs(5))?;
+        let mut controller = Self { session, ..Self::default() };
+        controller.refresh()?;
+        Ok(controller)
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -203,6 +213,10 @@ impl Controller {
 
     pub fn connected(&self) -> bool {
         self.session.host.as_ref().is_some_and(|host| host.is_running())
+    }
+
+    pub fn host(&self) -> Option<Arc<LocalHost>> {
+        self.session.host.clone()
     }
 
     pub fn problem(&self) -> Option<&str> {

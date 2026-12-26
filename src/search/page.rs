@@ -2,19 +2,19 @@
 //! text, so every quote and backslash is escaped twice.
 use super::{SearchError, lines::Hit};
 use crate::{index::IndexStats, source::Coverage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // Leave room in 4096 bytes for the JSON-RPC envelope, id and server metadata.
 pub(crate) const TEXT_BUDGET: usize = 3500;
 const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub generation: u64,
     /// A newer filesystem version may already be waiting to publish.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub updating: bool,
     pub returned_matches: usize,
     pub has_more: bool,
@@ -25,21 +25,21 @@ pub struct Page {
     pub files: Vec<FileHits>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct FileHits {
     pub root: String,
     pub path: String,
     pub matches: Vec<Line>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Line {
     pub line: usize,
     pub column: usize,
     pub text: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
 }
 

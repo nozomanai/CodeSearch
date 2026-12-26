@@ -109,7 +109,7 @@ struct Entry {
     contents: Contents,
 }
 
-#[derive(Default, Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     pub unreadable: usize,
