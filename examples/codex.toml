@@ -1,0 +1,7 @@
+[mcp_servers.codesearch]
+command = "D:/PROJECT/CodeSearch/bin/codesearch.exe"
+args = [
+    "--project-root", "D:/PROJECT/UE/LyraStarterGame",
+    "--engine-root", "D:/PROJECT/ue_index",
+    "--transport", "stdio",
+]

@@ -1,0 +1,4 @@
+files=117482 bytes=1208955744 read_ms=638.53
+invalid_utf8_files=14 nul_files=0 third_party_files=34508
+build_ms=6536.77 keys=166703 pairs=131056240 reserved_index_bytes=826980768
+compress_ms=338.15 compressed_bytes=428245859

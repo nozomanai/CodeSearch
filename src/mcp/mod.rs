@@ -1,0 +1,233 @@
+//! MCP stdio protocol and transport.
+mod protocol;
+#[cfg(windows)]
+pub mod shared;
+
+use crate::{Service, service::SEARCH_TIMEOUT};
+use crossbeam_channel::{Sender, bounded};
+use protocol::{Action, Call, error, failure, tool_result};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Read, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Instant,
+};
+
+const MAX_FRAME: usize = 1 << 20;
+const MAX_TOOL_RESPONSE: usize = 4096;
+const QUEUE_SIZE: usize = 32;
+const WORKERS: usize = 3;
+
+struct Job {
+    call: Call,
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+struct Connection<W> {
+    output: Mutex<W>,
+    pending: Mutex<HashMap<Value, Arc<AtomicBool>>>,
+}
+
+impl<W: Write> Connection<W> {
+    fn send(&self, message: &Value) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(message)?;
+        if message["result"].get("content").is_some() && bytes.len() + 1 > MAX_TOOL_RESPONSE {
+            bytes = serde_json::to_vec(&error(
+                &message["id"],
+                -32603,
+                "Tool result exceeded size budget",
+            ))?;
+        }
+        bytes.push(b'\n');
+        let mut stream = self.output.lock().expect("stdout lock");
+        stream.write_all(&bytes)?;
+        stream.flush()
+    }
+
+    fn handle(&self, action: Action, tx: &Sender<Job>) -> io::Result<()> {
+        match action {
+            Action::Reply(value) => self.send(&value),
+            Action::Ignore => Ok(()),
+            Action::Cancel(id) => {
+                if let Some(cancelled) = self.pending.lock().expect("requests lock").get(&id) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Action::Search(call) => {
+                let id = call.id.clone();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                {
+                    let mut pending = self.pending.lock().expect("requests lock");
+                    if pending.contains_key(&id) {
+                        drop(pending);
+                        return self.send(&error(&id, -32600, "Duplicate active request id"));
+                    }
+                    pending.insert(id.clone(), Arc::clone(&cancelled));
+                }
+                let deadline = Instant::now() + SEARCH_TIMEOUT;
+                if tx
+                    .try_send(Job {
+                        call,
+                        cancelled,
+                        deadline,
+                    })
+                    .is_err()
+                {
+                    self.pending.lock().expect("requests lock").remove(&id);
+                    return self.send(&error(&id, -32000, "Search queue full. Retry shortly."));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn execute(&self, service: &Service, job: Job) -> io::Result<()> {
+        let Call {
+            id,
+            modern,
+            request,
+        } = job.call;
+        let response = match service.search_until(request, &job.cancelled, job.deadline) {
+            Ok(page) => tool_result(&id, modern, serde_json::to_string(&page)?, false),
+            Err(err) => failure(&id, modern, err),
+        };
+        self.pending.lock().expect("requests lock").remove(&id);
+        if !job.cancelled.load(Ordering::Relaxed) {
+            self.send(&response)?;
+        }
+        Ok(())
+    }
+}
+
+/// Stdin stays responsive during searches. At EOF the queue drains before
+/// stdout closes. There are no sockets, listener threads or child processes.
+pub fn serve(service: Arc<Service>) -> io::Result<()> {
+    run(io::stdin().lock(), io::stdout(), &service)
+}
+
+fn run(mut input: impl BufRead, output: impl Write + Send, service: &Service) -> io::Result<()> {
+    let connection = Connection {
+        output: Mutex::new(output),
+        pending: Mutex::new(HashMap::new()),
+    };
+    let (tx, rx) = bounded::<Job>(QUEUE_SIZE);
+    thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                while let Ok(job) = rx.recv() {
+                    if connection.execute(service, job).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Drop the sender on every path, including a broken output pipe.
+        let tx = tx;
+        let mut bytes = Vec::with_capacity(4096);
+        loop {
+            bytes.clear();
+            if input
+                .by_ref()
+                .take((MAX_FRAME + 1) as u64)
+                .read_until(b'\n', &mut bytes)?
+                == 0
+            {
+                break;
+            }
+            if bytes.len() > MAX_FRAME {
+                if bytes.last() != Some(&b'\n') {
+                    input.skip_until(b'\n')?;
+                }
+                connection.send(&error(&Value::Null, -32600, "Message exceeds 1 MiB"))?;
+                continue;
+            }
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let action = match serde_json::from_slice(&bytes) {
+                Ok(value) => protocol::dispatch(value, service.roots()),
+                Err(_) => Action::Reply(error(&Value::Null, -32700, "Parse error")),
+            };
+            connection.handle(action, &tx)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, SearchRequest};
+    use serde_json::json;
+
+    fn request(id: u64) -> Action {
+        Action::Search(Call {
+            id: json!(id),
+            modern: false,
+            request: SearchRequest::new("unknown"),
+        })
+    }
+
+    #[test]
+    fn cancellation_and_expired_queue_jobs_never_look_like_zero_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            Config::new(vec![dir.path().into()], vec![])
+                .unwrap()
+                .watch(false)
+                .jobs(1)
+                .unwrap(),
+        )
+        .unwrap();
+        let conn = Connection {
+            output: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+        };
+        let (tx, rx) = bounded(1);
+        conn.handle(request(7), &tx).unwrap();
+        conn.handle(Action::Cancel(json!(7)), &tx).unwrap();
+        conn.execute(&service, rx.recv().unwrap()).unwrap();
+        assert!(conn.output.lock().unwrap().is_empty());
+        assert!(conn.pending.lock().unwrap().is_empty());
+
+        conn.handle(request(8), &tx).unwrap();
+        let mut job = rx.recv().unwrap();
+        job.deadline = Instant::now();
+        conn.execute(&service, job).unwrap();
+        let reply: Value = serde_json::from_slice(&conn.output.lock().unwrap()).unwrap();
+        assert_eq!(reply["id"], 8);
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let details: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(details["error"], "timeout");
+    }
+
+    #[test]
+    fn full_queue_and_duplicate_id_do_not_displace_the_active_job() {
+        let conn = Connection {
+            output: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+        };
+        let (tx, rx) = bounded(1);
+        for id in [9, 9, 10] {
+            conn.handle(request(id), &tx).unwrap();
+        }
+        let output = conn.output.lock().unwrap();
+        let responses: Vec<_> = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["error"]["code"], -32600);
+        assert_eq!(responses[1]["error"]["code"], -32000);
+        assert_eq!(conn.pending.lock().unwrap().len(), 1);
+        assert_eq!(rx.try_recv().unwrap().call.id, 9);
+    }
+}

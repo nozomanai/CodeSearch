@@ -1,0 +1,36 @@
+[package]
+name = "codesearch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Local, uncompressed in-memory source search over MCP stdio"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+crossbeam-channel = "0.5"
+dunce = "1.0"
+encoding_rs = "0.8"
+globset = "0.4"
+memchr = "2.8"
+notify = "8.2"
+rayon = "1.12"
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+walkdir = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1.52", features = ["io-util", "net", "rt-multi-thread", "sync"] }
+tokio-util = { version = "0.7", features = ["io-util"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"
+
+[lints.rust]
+unsafe_code = "forbid"

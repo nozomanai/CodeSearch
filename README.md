@@ -1,0 +1,135 @@
+# CodeSearch
+
+Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动，通过 MCP 的 `search_source` 返回路径、行号和命中行。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
+
+[架构与测试](docs/architecture.md) · [服务实测](research/mcp-results.json) · [早期方案调研](RESEARCH.md)
+
+## 本机实测
+
+Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件监听。系统文件缓存已热。进程启动到握手 17.5 毫秒，到首次建库完成 4.36 秒。就绪时工作集约 1.78 GiB，包含约 1.18 GiB 的解码源码。14 个文件含无效 UTF-8 字节，使用替换字符读入。
+
+| 常驻后逐个发起的 MCP 请求 | 总耗时 | 中位数 | P95 | 最慢 |
+| --- | ---: | ---: | ---: | ---: |
+| 直连，300 次连续换词 | 157.05 ms | 0.21 ms | 1.81 ms | 10.12 ms |
+| 直连，其中 99 次零命中 | 55.43 ms | 0.23 ms | 3.84 ms | 5.87 ms |
+| 共享，300 次连续换词 | 157.76 ms | 0.21 ms | 2.17 ms | 8.93 ms |
+| 共享，其中 99 次零命中 | 56.60 ms | 0.23 ms | 2.77 ms | 8.93 ms |
+
+从写入 stdio 到收到整条响应计时，不含模型推理。查询 `AActor::BeginPlay(` 的 9 次中位数为 0.99 毫秒。大范围短词、大小写不符的常见词、复杂路径筛选和深翻页可能更慢。样本最慢值不代表所有查询的上限。[测量方法和复现步骤](research/README.md)
+
+## 在 Windows 上使用
+
+当前工作区的可执行文件是 `bin\codesearch.exe`。示例使用本机的 Lyra 和 UE 源码目录，换项目时只需改根目录。单个客户端可直接使用下面的配置。
+
+~~~json
+{
+  "mcpServers": {
+    "codesearch": {
+      "command": "D:/PROJECT/CodeSearch/bin/codesearch.exe",
+      "args": [
+        "--project-root", "D:/PROJECT/UE/LyraStarterGame",
+        "--engine-root", "D:/PROJECT/ue_index",
+        "--transport", "stdio"
+      ]
+    }
+  }
+}
+~~~
+
+| 需求 | JSON 客户端 | Codex TOML |
+| --- | --- | --- |
+| 客户端自行启动服务，退出时释放内存 | [mcp.json](examples/mcp.json) | [codex.toml](examples/codex.toml) |
+| 多个会话共用一份常驻索引 | [mcp-shared.json](examples/mcp-shared.json) | [codex-shared.toml](examples/codex-shared.toml) |
+
+把所选示例的 `codesearch` 条目合入客户端已有配置，保留其他服务。两种方式选一种。**直接连接时不必先运行 `index`**，每个由客户端启动的服务进程都会自己建一份索引。建库时可握手，过早搜索会返回 `indexing` 和重试时间。
+
+### 多个 AI 会话共享索引
+
+在 Windows 上先打开一个 PowerShell 窗口，在此项目根目录运行以下命令，保持窗口开启。
+
+~~~powershell
+.\bin\codesearch.exe host ue --project-root D:\PROJECT\UE\LyraStarterGame --engine-root D:\PROJECT\ue_index
+~~~
+
+看到 `ready in` 后，客户端使用共享配置。可执行文件相同，参数改为 `["connect", "ue"]`。每个客户端仍走 stdio，桥接进程通过本机 Windows 命名管道接入同一份索引。客户端关闭后索引保留，按 Ctrl+C 结束 `host` 才会释放。换项目需调整 `host` 的参数并重启。最多同时连接 8 个客户端。
+
+本机[共享模式实测](research/mcp-shared-results.json)中，主进程建库 4.56 秒，就绪时工作集约 1.78 GiB。此时启动一个新桥接进程到完成 MCP 握手约 15.5 毫秒，该进程工作集约 11.2 MiB。工作集包含可共享内存，不能直接作为新增的物理内存占用。
+
+共享模式拒绝远程管道连接，访问控制使用 [Windows 默认管道权限](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)，没有额外的应用层认证。仅在可信本机上共享。需要隔离时选直接 stdio 模式。无论哪种模式，客户端都能通过查询看到已收录的源码片段，请只配置允许其访问的目录。
+
+### 从源码构建或检查
+
+构建需 Rust 1.91+、Cargo 和当前平台的链接工具。已构建的 exe 可直接运行。更新 `bin` 前请先关闭占用这个文件的服务。
+
+~~~powershell
+# 构建并复制到 bin\codesearch.exe。依赖已缓存时可加 -Offline。
+.\scripts\build.ps1
+
+# 只打印当前目录的建库统计
+.\bin\codesearch.exe index --project-root .
+
+# 一次性查询并打印第一页，便于检查范围和匹配规则
+.\bin\codesearch.exe search 'AActor::BeginPlay(' --engine-root D:\PROJECT\ue_index -C 1
+~~~
+
+`cargo build --locked --release` 也可独立构建，产物位于 `target/release`。`index` 和 `search` 都会在退出时释放内存，`search` 不发放跨进程游标。**连续检索请复用 MCP 会话**，避免每条搜索都重新建库。
+
+## 搜索接口
+
+MCP 只暴露一个只读工具 `search_source`。可以从限定名开始，或者在特定目录按整词查找。以下分别是两次工具调用的 `arguments`。
+
+~~~json
+{"query":"AActor::BeginPlay(","root":"ue_index","contextLines":1}
+~~~
+
+~~~json
+{"query":"Tick","wholeWord":true,"root":"LyraStarterGame","filePattern":"Source/**/*.cpp","limit":5}
+~~~
+
+| 参数 | 含义 |
+| --- | --- |
+| `query` | 必填，单行字面量，保留首尾空格，不接受纯空白或 NUL，最多 256 个 UTF-8 字节 |
+| `caseSensitive` | 默认 `true`。设为 `false` 折叠 ASCII 大小写 |
+| `wholeWord` | 默认 `false`。设为 `true` 要求匹配两侧都不是 `[a-zA-Z0-9_]`，可排除 `TickComponent` 中的 `Tick` |
+| `root` | 默认全部。根目录末级名称，同名追加 `-2` 等，具体可查 `tools/list` |
+| `file` / `filePattern` | 二选一。根目录下的精确相对路径或 glob，路径兼容两种斜杠，忽略 ASCII 大小写，`*` 可跨目录 |
+| `limit` | 每页最多 1–50 行，默认 10 行。完整工具响应另有限额 4 KiB |
+| `perFile` | 每个文件每轮 1–50 行，默认 2 行，指定 `file` 时默认等于 `limit` |
+| `contextLines` | 前后各带 0–3 行，默认 0。长行围绕命中裁剪，预算不足时可省略邻行 |
+| `cursor` | 翻页时填入上次的 `nextCursor`，其余参数保持一致 |
+
+命中按项目、项目插件、引擎、第三方的优先级排列，同一层按根目录配置顺序和相对路径排序。文件分组，每个匹配行只返回第一个合格位置。所有文件各取一轮后，再继续下一轮。找到足够的结果即停止，不为给出总数遍历所有文件。
+
+工具返回一个文本块，内容为 JSON。以下为只收录一个 UTF-8 文件时的示例。
+
+~~~json
+{
+  "generation": 1,
+  "returnedMatches": 1,
+  "hasMore": false,
+  "files": [{
+    "root": "Game",
+    "path": "Source/MyActor.cpp",
+    "matches": [{"line": 42, "column": 6, "text": "void AMyActor::BeginPlay()"}]
+  }]
+}
+~~~
+
+- `line`、`column` 均从 1 开始，列号按解码后原行的 UTF-8 字节计算。换行支持 LF、CRLF。返回的代码保留原大小写，可能命中注释、字符串、同名方法或宏。v1 不提供正则、符号解析或定义与引用分类。
+- `returnedMatches` 只统计本页。`hasMore: true` 时可用游标续查，通常优先缩小到具体路径。`invalid_cursor` 表示参数、索引版本或服务实例变化，去掉游标从头查。
+- `updating: true` 表示已知存在待发布的改动或查询时快照已更换。保存后有短暂延迟，刚写入、通知还未送达时也可能查到旧版。`generation` 标识本次读取的快照。
+- `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
+- `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
+
+## 收录范围
+
+`--project-root` 和 `--engine-root` 都可重复指定，根目录不可重叠。均未传入时取进程工作目录。默认递归搜索以下扩展名。
+
+~~~text
+c cc cpp cxx h hh hpp hxx inl ipp tpp ixx cppm m mm inc usf ush hlsl hlsli glsl cs as rs
+~~~
+
+- `--extensions cpp,h,inl,ini` **替换**默认列表。`--exclude "**/ThirdParty/**"` 增加排除规则，可重复。`--max-file-mib` 默认 32，接受 1–1024。
+- 跳过点号开头的文件和目录、树内符号链接、Windows 重解析点，以及 `Binaries`、`Intermediate`、`DerivedDataCache`、`Saved`、`node_modules`、`target`、`build`、`out`、`dist`、`__pycache__` 目录。目录名忽略 ASCII 大小写。没有额外应用 `.gitignore`。`ThirdParty` 默认收录，结果靠后。
+- 读取 UTF-8、带 BOM 的 UTF-8 或 UTF-16 LE/BE。无 BOM 的无效 UTF-8 字节按替换字符处理，含 NUL 的内容作为二进制跳过。
+- `--jobs 4` 可调整建库线程数，默认最多 8。`--no-watch` 关闭监听，适合只读快照。服务日志只写 stderr，stdout 留给 MCP。

@@ -1,0 +1,144 @@
+//! Optional local fan-in for Windows. The host owns one Service. Each bridge
+//! only copies stdin/stdout and has no access to the catalog or index config.
+use crate::{Config, Service};
+use anyhow::{Context, Result, ensure};
+use std::{
+    io::{self, BufReader, Read, Write},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+use tokio::{
+    net::windows::named_pipe::{ClientOptions, ServerOptions},
+    runtime::{Builder, Runtime},
+    sync::Semaphore,
+};
+use tokio_util::io::SyncIoBridge;
+
+const MAX_CLIENTS: usize = 8;
+
+fn address(name: &str) -> Result<String> {
+    ensure!(
+        (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "pipe name must be 1..48 ASCII letters, digits, hyphens or underscores"
+    );
+    Ok(format!(r"\\.\pipe\CodeSearch-v1-{name}"))
+}
+
+fn runtime() -> io::Result<Runtime> {
+    Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_io()
+        .build()
+}
+
+/// Start one explicit foreground owner. The OS closes all pipe instances
+/// when it exits. No endpoint file, port or daemon is created.
+pub fn host(config: Config, name: &str) -> Result<()> {
+    let addr = address(name)?;
+    let rt = runtime()?;
+    let result = rt.block_on(async {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(true)
+            .reject_remote_clients(true);
+        let mut listener = options.create(&addr).with_context(|| {
+            format!("cannot own pipe '{name}'; another host may already be running")
+        })?;
+        options.first_pipe_instance(false);
+        let service = Arc::new(Service::start(config)?);
+        let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+        eprintln!("codesearch: local pipe '{name}' listening");
+        loop {
+            listener.connect().await?;
+            let next = options.create(&addr)?;
+            let pipe = std::mem::replace(&mut listener, next);
+            // An extra connection must not sit forever waiting for an idle
+            // long-lived client to release a permit.
+            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                eprintln!("codesearch: shared connection limit reached");
+                continue;
+            };
+            let service = Arc::clone(&service);
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let (rx, tx) = tokio::io::split(pipe);
+                let reader = BufReader::new(FramedInput {
+                    reader: SyncIoBridge::new(rx),
+                    done: false,
+                });
+                if let Err(e) = super::run(reader, SyncIoBridge::new(tx), &service)
+                    && e.kind() != io::ErrorKind::BrokenPipe
+                {
+                    eprintln!("codesearch: client disconnected: {e}");
+                }
+            });
+        }
+    });
+    rt.shutdown_background();
+    result
+}
+
+/// Byte-mode named pipes have no half-close. Raw NUL is not legal JSON, so
+/// the bridge writes it at stdin EOF to let the host drain outstanding RPCs
+/// before it closes the response stream.
+struct FramedInput<R> {
+    reader: R,
+    done: bool,
+}
+
+impl<R: Read> Read for FramedInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        let n = self.reader.read(buf)?;
+        if let Some(end) = memchr::memchr(0, &buf[..n]) {
+            self.done = true;
+            return Ok(end);
+        }
+        Ok(n)
+    }
+}
+
+pub fn connect(name: &str) -> Result<()> {
+    let addr = address(name)?;
+    let rt = runtime()?;
+    let pipe = {
+        let _guard = rt.enter();
+        let mut attempts = 0;
+        loop {
+            match ClientOptions::new().open(&addr) {
+                Ok(pipe) => break pipe,
+                Err(e) if e.raw_os_error() == Some(231) && attempts < 25 => {
+                    // ERROR_PIPE_BUSY during simultaneous client startup.
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("start 'codesearch host {name}' first"));
+                }
+            }
+        }
+    };
+    let (rx, tx) = tokio::io::split(pipe);
+    let mut writer = SyncIoBridge::new_with_handle(tx, rt.handle().clone());
+    let mut reader = SyncIoBridge::new_with_handle(rx, rt.handle().clone());
+    // Do not block on stdin if the host exits first.
+    thread::Builder::new()
+        .name("codesearch-stdin".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut writer);
+            let _ = writer.write_all(&[0]);
+            let _ = writer.flush();
+        })?;
+    let mut out = io::stdout().lock();
+    match io::copy(&mut reader, &mut out) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.into()),
+        _ => out.flush()?,
+    }
+    Ok(())
+}

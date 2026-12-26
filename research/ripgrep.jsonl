@@ -1,0 +1,5 @@
+{"manifest": 116775, "rg": 116775, "extra": 0, "missing": 0}
+{"test": "rg/list", "ms": [312.807, 321.742, 317.344], "median_ms": 317.344, "result": 116775}
+{"test": "rg/rare", "ms": [1026.115, 1087.976, 1060.5], "median_ms": 1060.5, "result": 1}
+{"test": "rg/miss", "ms": [1070.006, 1130.357, 1089.039], "median_ms": 1089.039, "result": 0}
+{"test": "rg/rare/ignore_case", "ms": [1060.134, 1041.673, 1052.69], "median_ms": 1052.69, "result": 2}

@@ -1,0 +1,3 @@
+[mcp_servers.codesearch]
+command = "D:/PROJECT/CodeSearch/bin/codesearch.exe"
+args = ["connect", "ue"]

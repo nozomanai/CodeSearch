@@ -1,0 +1,153 @@
+{
+  "mode": "shared",
+  "readyMs": 4558.501,
+  "index": {
+    "generation": 1,
+    "files": 123352,
+    "sourceBytes": 1272171581,
+    "segments": 86,
+    "postingCount": 136296285,
+    "postingBytes": 272592570,
+    "coverage": {
+      "unreadable": 0,
+      "tooLarge": 0,
+      "binary": 0,
+      "lossy": 14
+    },
+    "watching": true
+  },
+  "memoryBytes": {
+    "WorkingSet64": 1912131584,
+    "PeakWorkingSet64": 1912135680,
+    "PrivateMemorySize64": 1924648960
+  },
+  "handshakeMs": 15.488,
+  "version": "0.1.0",
+  "bridgeMemoryBytes": {
+    "WorkingSet64": 11714560,
+    "PeakWorkingSet64": 11792384,
+    "PrivateMemorySize64": 4513792
+  },
+  "latency": {
+    "all": {
+      "count": 300,
+      "totalMs": 157.7645,
+      "p50Ms": 0.2107,
+      "p95Ms": 2.1734,
+      "maxMs": 8.9262,
+      "maxBytes": 3304
+    },
+    "miss": {
+      "count": 99,
+      "totalMs": 56.5983,
+      "p50Ms": 0.226,
+      "p95Ms": 2.7745,
+      "maxMs": 8.9262,
+      "maxBytes": 236
+    },
+    "hit": {
+      "count": 201,
+      "totalMs": 101.1662,
+      "p50Ms": 0.2022,
+      "p95Ms": 2.1734,
+      "maxMs": 6.8288,
+      "maxBytes": 3304
+    },
+    "qualified": {
+      "count": 100,
+      "totalMs": 55.4316,
+      "p50Ms": 0.2613,
+      "p95Ms": 2.1734,
+      "maxMs": 6.8288,
+      "maxBytes": 3304
+    },
+    "partial": {
+      "count": 100,
+      "totalMs": 45.4224,
+      "p50Ms": 0.1615,
+      "p95Ms": 1.7487,
+      "maxMs": 3.8969,
+      "maxBytes": 3187
+    },
+    "guess": {
+      "count": 100,
+      "totalMs": 56.9105,
+      "p50Ms": 0.226,
+      "p95Ms": 2.0041,
+      "maxMs": 8.9262,
+      "maxBytes": 544
+    }
+  },
+  "fixed": {
+    "AActor::BeginPlay(": {
+      "count": 9,
+      "totalMs": 12.7004,
+      "p50Ms": 1.1157,
+      "p95Ms": 3.7571,
+      "maxMs": 3.7571,
+      "maxBytes": 393,
+      "returned": 1,
+      "more": false
+    },
+    "ALyraCharacter::BeginPlay(": {
+      "count": 9,
+      "totalMs": 2.4017,
+      "p50Ms": 0.2313,
+      "p95Ms": 0.4894,
+      "maxMs": 0.4894,
+      "maxBytes": 410,
+      "returned": 1,
+      "more": false
+    },
+    "Tick": {
+      "count": 9,
+      "totalMs": 0.6323,
+      "p50Ms": 0.0614,
+      "p95Ms": 0.1356,
+      "maxMs": 0.1356,
+      "maxBytes": 1702,
+      "returned": 10,
+      "more": true
+    },
+    "AActor::BeginPlayNow(": {
+      "count": 9,
+      "totalMs": 2.5334,
+      "p50Ms": 0.2524,
+      "p95Ms": 0.4138,
+      "maxMs": 0.4138,
+      "maxBytes": 236,
+      "returned": 0,
+      "more": false
+    },
+    "AActor::BeginPlay__NoSuchMethod9182(": {
+      "count": 9,
+      "totalMs": 0.5018,
+      "p50Ms": 0.0492,
+      "p95Ms": 0.0871,
+      "maxMs": 0.0871,
+      "maxBytes": 236,
+      "returned": 0,
+      "more": false
+    },
+    "~@": {
+      "count": 9,
+      "totalMs": 27.543,
+      "p50Ms": 2.4185,
+      "p95Ms": 6.2499,
+      "maxMs": 6.2499,
+      "maxBytes": 876,
+      "returned": 2,
+      "more": false
+    },
+    "::": {
+      "count": 9,
+      "totalMs": 0.6259,
+      "p50Ms": 0.0607,
+      "p95Ms": 0.1178,
+      "maxMs": 0.1178,
+      "maxBytes": 2081,
+      "returned": 10,
+      "more": true
+    }
+  }
+}

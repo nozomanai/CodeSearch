@@ -1,0 +1,186 @@
+//! MCP protocol mappings only. No IO, indexing or background work here.
+use crate::{Root, SearchError, SearchRequest, search};
+use serde_json::{Value, json};
+
+const TOOL: &str = "search_source";
+const MODERN: &str = "2026-07-28";
+const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPS_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+
+fn server_info() -> Value {
+    json!({"name":"codesearch","version":env!("CARGO_PKG_VERSION")})
+}
+
+fn versions() -> Vec<&'static str> {
+    std::iter::once(MODERN)
+        .chain(LEGACY.iter().copied())
+        .collect()
+}
+
+fn definition(roots: &[Root]) -> Value {
+    let names: Vec<_> = roots.iter().map(|r| &r.name).collect();
+    json!({
+        "name": TOOL,
+        "description": "Search source lines for literal text, including comments and strings. Prefer qualified names or narrow the path. Results are JSON grouped by root and relative path with 1-based lines and UTF-8 byte columns. If updating is true, retry after edits settle. If hasMore is true, repeat the arguments plus cursor=nextCursor. No regex or semantic resolution. Check coverage for skipped or lossy files.",
+        "annotations": { "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false },
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["query"],
+            "properties":{
+                "query":{"type":"string","minLength":1,"maxLength":search::MAX_QUERY,
+                    "description":"Single-line literal, up to 256 UTF-8 bytes. Example: AActor::BeginPlay("},
+                "caseSensitive":{"type":"boolean","default":true,
+                    "description":"Set false for ASCII case-insensitive matching."},
+                "wholeWord":{"type":"boolean","default":false,
+                    "description":"Both boundaries must be outside [a-zA-Z0-9_]."},
+                "root":{"type":"string","enum":names,"description":"Optional root name. Omit to search all."},
+                "file":{"type":"string","maxLength":search::MAX_PATH,
+                    "description":"Exact root-relative path. Cannot combine with filePattern."},
+                "filePattern":{"type":"string","maxLength":search::MAX_PATH,
+                    "description":"Root-relative path glob, e.g. Source/**/*.cpp or *GameFramework/*.h."},
+                "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
+                    "description":"Maximum matching lines per page. A 4 KiB response budget also applies."},
+                "perFile":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,
+                    "description":"Hits per file in each round. Defaults to 2, or limit for a single file."},
+                "contextLines":{"type":"integer","minimum":0,"maximum":search::MAX_CONTEXT,"default":0,
+                    "description":"Neighbor lines on each side. Long lines may be clipped."},
+                "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR,"description":"Opaque continuation for the same query and index generation."}
+            }
+        }
+    })
+}
+
+pub(super) struct Call {
+    pub id: Value,
+    pub modern: bool,
+    pub request: SearchRequest,
+}
+
+pub(super) enum Action {
+    Ignore,
+    Cancel(Value),
+    Reply(Value),
+    Search(Call),
+}
+
+pub(super) fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn result(id: &Value, modern: bool, mut data: Value) -> Value {
+    if modern {
+        data["resultType"] = json!("complete");
+        data["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info()});
+    }
+    json!({"jsonrpc":"2.0","id":id,"result":data})
+}
+
+pub(super) fn tool_result(id: &Value, modern: bool, text: String, failed: bool) -> Value {
+    result(
+        id,
+        modern,
+        json!({"content":[{"type":"text","text":text}],"isError":failed}),
+    )
+}
+
+pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
+    let code = match err {
+        SearchError::Building => "indexing",
+        SearchError::Timeout => "timeout",
+        SearchError::Cursor => "invalid_cursor",
+        SearchError::Invalid(_) => "invalid_arguments",
+        SearchError::Unavailable => "unavailable",
+        SearchError::Cancelled => "cancelled",
+        SearchError::TooLarge => "response_too_large",
+    };
+    let mut body = json!({"error":code,"message":err.to_string()});
+    if matches!(err, SearchError::Building) {
+        body["retryAfterMs"] = json!(1000);
+    }
+    tool_result(id, modern, body.to_string(), true)
+}
+
+pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
+    let Some(method) = input.get("method").and_then(Value::as_str) else {
+        return Action::Reply(error(&Value::Null, -32600, "Invalid request"));
+    };
+    if input.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Action::Reply(error(&Value::Null, -32600, "Expected JSON-RPC 2.0"));
+    }
+    let Some(id) = input.get("id").cloned() else {
+        return if method == "notifications/cancelled" {
+            Action::Cancel(input["params"]["requestId"].clone())
+        } else {
+            Action::Ignore
+        };
+    };
+    if !(id.is_string() || id.is_i64() || id.is_u64()) || id.to_string().len() > 192 {
+        return Action::Reply(error(&Value::Null, -32600, "Invalid or oversized id"));
+    }
+    let params = &input["params"];
+    if !params.is_null() && !params.is_object() {
+        return Action::Reply(error(&id, -32602, "Expected object params"));
+    }
+
+    let meta = &params["_meta"];
+    let modern = method == "server/discover" || meta.get(VERSION_KEY).is_some();
+    if modern {
+        let Some(version) = meta[VERSION_KEY].as_str() else {
+            return Action::Reply(error(&id, -32602, "Missing protocol version"));
+        };
+        if version != MODERN {
+            let mut response = error(&id, -32022, "Unsupported protocol version");
+            response["error"]["data"] = json!({"supported":versions(),"requested":version});
+            return Action::Reply(response);
+        }
+        if !meta[CAPS_KEY].is_object() {
+            return Action::Reply(error(&id, -32602, "Missing client capabilities"));
+        }
+    }
+    let data = match method {
+        "initialize" if !modern => {
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|version| LEGACY.contains(version))
+                .unwrap_or(LEGACY[0]);
+            json!({"serverInfo":server_info(),"protocolVersion":version,"capabilities":{"tools":{}}})
+        }
+        "server/discover" => json!({"supportedVersions":versions(),"capabilities":{"tools":{}}}),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":[definition(roots)]}),
+        "tools/call" => {
+            if params["name"].as_str() != Some(TOOL) {
+                return Action::Reply(error(&id, -32602, "Unknown tool; use search_source"));
+            }
+            let args = input["params"]["arguments"].take();
+            let request: SearchRequest = match serde_json::from_value(args) {
+                Ok(q) => q,
+                Err(err) => {
+                    let mut text = err.to_string();
+                    text.truncate(text.floor_char_boundary(256.min(text.len())));
+                    return Action::Reply(tool_result(
+                        &id,
+                        modern,
+                        json!({"error":"invalid_arguments","message":text}).to_string(),
+                        true,
+                    ));
+                }
+            };
+            return Action::Search(Call {
+                id,
+                modern,
+                request,
+            });
+        }
+        "resources/list" | "resources/templates/list" if !modern => {
+            if method == "resources/list" {
+                json!({"resources":[]})
+            } else {
+                json!({"resourceTemplates":[]})
+            }
+        }
+        "prompts/list" if !modern => json!({"prompts":[]}),
+        _ => return Action::Reply(error(&id, -32601, "Method not found")),
+    };
+    Action::Reply(result(&id, modern, data))
+}

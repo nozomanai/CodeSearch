@@ -1,0 +1,324 @@
+use codesearch::{Config, SearchError, SearchRequest, Service};
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use tempfile::{TempDir, tempdir};
+
+fn write(dir: &Path, path: &str, contents: impl AsRef<[u8]>) {
+    let dest = dir.join(path);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(dest, contents).unwrap();
+}
+
+fn start(config: Config) -> Service {
+    let s = Service::start(config.watch(false).jobs(2).unwrap()).unwrap();
+    s.wait_ready(Duration::from_secs(10)).unwrap();
+    s
+}
+
+fn build(entries: &[(&str, &str)]) -> (TempDir, Service) {
+    let root = tempdir().unwrap();
+    for &(p, s) in entries {
+        write(root.path(), p, s);
+    }
+    let svc = start(Config::new(vec![root.path().into()], vec![]).unwrap());
+    (root, svc)
+}
+
+#[test]
+fn verifies_full_string_and_respects_file_boundaries() {
+    let (_dir, svc) = build(&[
+        ("a.h", "abc bcd cde\nabc\nde\nabc"),
+        ("b.cpp", "de \nabcde abcde\nx"),
+    ]);
+    let p = svc.search(SearchRequest::new("abcde")).unwrap();
+    assert_eq!(p.returned_matches, 1);
+    assert_eq!(p.files[0].path, "b.cpp");
+    assert_eq!(p.files[0].matches[0].line, 2);
+    assert!(!p.has_more);
+    assert_eq!(
+        svc.search(SearchRequest::new("abcdeX"))
+            .unwrap()
+            .returned_matches,
+        0
+    );
+    assert_eq!(
+        svc.search(SearchRequest::new("x"))
+            .unwrap()
+            .returned_matches,
+        1
+    );
+}
+
+#[test]
+fn identifier_case_and_context_use_original_utf8_byte_columns() {
+    let (_dir, svc) = build(&[(
+        "Source/角色.cpp",
+        "zero\r\nTick1 Tick_ _Tick TickComponent\r\n中: TickXYZ tick() Tick\r\n\r\nx",
+    )]);
+    let mut req = SearchRequest::new("tick");
+    req.case_sensitive = false;
+    req.whole_word = true;
+    req.context_lines = 2;
+    let p = svc.search(req.clone()).unwrap();
+    assert_eq!(p.returned_matches, 1);
+    let hit = &p.files[0].matches[0];
+    assert_eq!((hit.line, hit.column), (3, "中: TickXYZ ".len() + 1));
+    assert_eq!(hit.text, "中: TickXYZ tick() Tick");
+    assert_eq!(hit.before, ["zero", "Tick1 Tick_ _Tick TickComponent"]);
+    assert_eq!(hit.after, ["", "x"]);
+    req.case_sensitive = true;
+    req.query = "Tick".into();
+    let p = svc.search(req).unwrap();
+    assert_eq!(
+        p.files[0].matches[0].column,
+        "中: TickXYZ tick() ".len() + 1
+    );
+    assert_eq!(
+        svc.search(SearchRequest::new("中:"))
+            .unwrap()
+            .returned_matches,
+        1
+    );
+}
+
+#[test]
+fn scope_order_and_discovery_pruning_are_deterministic() {
+    let root = tempdir().unwrap();
+    let game = root.path().join("Game");
+    let engine = root.path().join("Engine");
+    for path in [
+        "Source/Game.cpp",
+        "Plugins/P/Source/F.h",
+        "ThirdParty/F.cpp",
+        "Intermediate/X.generated.h",
+        "Binaries/X.cpp",
+        "Saved/X.cpp",
+        ".git/x.cpp",
+        "DerivedDataCache/X.cpp",
+        "Source/data.uasset",
+        "Foo/Skip.cpp",
+    ] {
+        write(&game, path, "FindMe");
+    }
+    write(&engine, "Runtime/F.cpp", "FindMe");
+    let cfg = Config::new(vec![game], vec![engine])
+        .unwrap()
+        .exclude(&["Foo/**".into()])
+        .unwrap();
+    let svc = start(cfg);
+    let mut q = SearchRequest::new("FindMe");
+    let p = svc.search(q.clone()).unwrap();
+    assert_eq!(
+        p.files.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
+        [
+            "Source/Game.cpp",
+            "Plugins/P/Source/F.h",
+            "Runtime/F.cpp",
+            "ThirdParty/F.cpp"
+        ]
+    );
+    q.root = Some("Game".into());
+    q.file_pattern = Some("**\\*.CPP".into());
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 2);
+    q.file = Some("source\\game.cpp".into());
+    assert!(matches!(
+        svc.search(q.clone()),
+        Err(SearchError::Invalid(_))
+    ));
+    q.file_pattern = None;
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 1);
+    q.file = Some("../Engine/Runtime/F.cpp".into());
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 0);
+    q.root = Some("unknown".into());
+    assert!(svc.search(q).is_err());
+}
+
+#[test]
+fn extension_overrides_size_limits_and_boms_are_visible() {
+    let dir = tempdir().unwrap();
+    write(dir.path(), "a.txt", [0xff, 0xfe, b'A', 0, b'B', 0]);
+    write(dir.path(), "bin.txt", [0, 1, 2]);
+    write(dir.path(), "large.txt", "AB1234567");
+    write(dir.path(), "lossy.txt", [0x80, b'A', b'B']);
+    write(dir.path(), "x.cpp", "AB");
+    let cfg = Config::new(vec![dir.path().into()], vec![])
+        .unwrap()
+        .extensions(&[".TXT".into()])
+        .unwrap()
+        .max_file_bytes(8)
+        .unwrap();
+    let svc = start(cfg);
+    let p = svc.search(SearchRequest::new("AB")).unwrap();
+    let coverage = p.coverage.unwrap();
+    assert_eq!(
+        (coverage.binary, coverage.too_large, coverage.lossy),
+        (1, 1, 1)
+    );
+    assert_eq!(p.returned_matches, 2);
+    assert_eq!(p.files[0].matches[0].column, 1);
+}
+
+#[test]
+fn result_pages_are_lossless_under_limits_context_and_escaping() {
+    let dir = tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for id in 0..13 {
+        let name = format!("d/试验_{id}.cpp");
+        let mut body = String::new();
+        for ln in 1..=id + 1 {
+            let pad = "\t\"\\汉字".repeat(30 + ln);
+            body.push_str(&format!("{pad}LongMatch{pad}\r\n"));
+            expected.insert((name.clone(), ln));
+        }
+        write(dir.path(), &name, body);
+    }
+    let svc = start(Config::new(vec![dir.path().into()], vec![]).unwrap());
+    for (limit, per_file, context) in [(1, 1, 0), (4, 3, 0), (12, 2, 2), (50, 50, 3)] {
+        let mut q = SearchRequest::new("LongMatch");
+        q.limit = limit;
+        q.per_file = Some(per_file);
+        q.context_lines = context;
+        let mut observed = BTreeSet::new();
+        loop {
+            let page = svc.search(q.clone()).unwrap();
+            assert!(page.returned_matches > 0 && page.returned_matches <= limit);
+            let encoded = serde_json::to_vec(&serde_json::to_string(&page).unwrap()).unwrap();
+            assert!(encoded.len() <= 3500);
+            for file in &page.files {
+                assert!(file.matches.len() <= per_file);
+                for line in &file.matches {
+                    assert!(line.text.contains("LongMatch"));
+                    assert!(observed.insert((file.path.clone(), line.line)));
+                }
+            }
+            assert_eq!(page.has_more, page.next_cursor.is_some());
+            let Some(token) = page.next_cursor else { break };
+            q.cursor = Some(token);
+        }
+        assert_eq!(observed, expected);
+    }
+}
+
+#[test]
+fn exact_limit_does_not_claim_more_and_cursor_cannot_change_scope() {
+    let (_dir, svc) = build(&[("one.cpp", "abc\nabc\n"), ("two.cpp", "abc")]);
+    let mut q = SearchRequest::new("abc");
+    q.limit = 3;
+    assert!(!svc.search(q.clone()).unwrap().has_more);
+    q.limit = 2;
+    q.cursor = svc.search(q.clone()).unwrap().next_cursor;
+    let mut other = q.clone();
+    other.query = "bc".into();
+    assert!(matches!(svc.search(other), Err(SearchError::Cursor)));
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 1);
+    q.cursor = Some("0.0.ff.0.0.0".into());
+    assert!(matches!(svc.search(q), Err(SearchError::Cursor)));
+}
+
+#[test]
+fn invalid_requests_are_errors_not_empty_results() {
+    let (_dir, svc) = build(&[]);
+    for bad in ["", " \t", "a\nb", "a\rb", "\0"] {
+        assert!(matches!(
+            svc.search(SearchRequest::new(bad)),
+            Err(SearchError::Invalid(_))
+        ));
+    }
+    assert!(svc.search(SearchRequest::new("a".repeat(257))).is_err());
+    let mut q = SearchRequest::new("ok");
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 0);
+    q.limit = 51;
+    assert!(svc.search(q.clone()).is_err());
+    q.limit = 0;
+    assert!(svc.search(q.clone()).is_err());
+    q.limit = 10;
+    q.file_pattern = Some("[".into());
+    assert!(svc.search(q).is_err());
+}
+
+#[test]
+fn snapshot_does_not_open_files_during_search() {
+    let (dir, svc) = build(&[("file.hpp", "rare_marker")]);
+    fs::remove_file(dir.path().join("file.hpp")).unwrap();
+    assert_eq!(
+        svc.search(SearchRequest::new("rare_marker"))
+            .unwrap()
+            .returned_matches,
+        1
+    );
+}
+
+#[test]
+fn overlapping_roots_are_rejected() {
+    let root = tempdir().unwrap();
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    assert!(Config::new(vec![root.path().into()], vec![sub]).is_err());
+}
+
+#[test]
+fn paging_preserves_priority_across_roots_and_duplicate_directory_names() {
+    let dir = tempdir().unwrap();
+    let game = dir.path().join("a/Sources");
+    let engine = dir.path().join("b/Sources");
+    for folder in [&game, &engine] {
+        write(folder, "same.cpp", "Find\nFind\nFind");
+        write(folder, "ThirdParty/same.cpp", "Find");
+    }
+    write(&game, "Plugins/extra.cpp", "Find");
+    let svc = start(Config::new(vec![game], vec![engine]).unwrap());
+    assert_eq!(svc.roots()[1].name, "Sources-2");
+    let stats = svc.wait_ready(Duration::ZERO).unwrap();
+    assert_eq!(stats.segments, 5);
+    let mut q = SearchRequest::new("Find");
+    q.limit = 3;
+    let mut observed = Vec::new();
+    loop {
+        let page = svc.search(q.clone()).unwrap();
+        for file in page.files {
+            for line in file.matches {
+                observed.push(format!("{}:{}:{}", file.root, file.path, line.line));
+            }
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        q.cursor = Some(cursor);
+    }
+    assert_eq!(
+        observed,
+        [
+            "Sources:same.cpp:1",
+            "Sources:same.cpp:2",
+            "Sources:Plugins/extra.cpp:1",
+            "Sources-2:same.cpp:1",
+            "Sources-2:same.cpp:2",
+            "Sources:ThirdParty/same.cpp:1",
+            "Sources-2:ThirdParty/same.cpp:1",
+            "Sources:same.cpp:3",
+            "Sources-2:same.cpp:3",
+        ]
+    );
+    let mut q = SearchRequest::new("Find");
+    q.root = Some("sources-2".into());
+    q.file = Some("same.cpp".into());
+    let page = svc.search(q).unwrap();
+    assert_eq!(page.returned_matches, 3);
+    assert_eq!(page.files.len(), 1);
+    assert_eq!(page.files[0].root, "Sources-2");
+}
+
+#[cfg(unix)]
+#[test]
+fn source_tree_links_do_not_escape_the_root() {
+    let root = tempdir().unwrap();
+    let sibling = tempdir().unwrap();
+    write(sibling.path(), "other.cpp", "KeepOut");
+    std::os::unix::fs::symlink(sibling.path(), root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(
+        sibling.path().join("other.cpp"),
+        root.path().join("link.cpp"),
+    )
+    .unwrap();
+    let svc = start(Config::new(vec![root.path().into()], vec![]).unwrap());
+    assert_eq!(svc.wait_ready(Duration::ZERO).unwrap().files, 0);
+}
