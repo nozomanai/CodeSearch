@@ -20,7 +20,7 @@ fn versions() -> Vec<&'static str> {
 
 fn definition(roots: &[Root]) -> Value {
     let names: Vec<_> = roots.iter().map(|r| &r.name).collect();
-    json!({
+    let mut definition = json!({
         "name": TOOL,
         "description": "Search source lines for literal text, including comments and strings. Prefer qualified names or narrow the path. Results are JSON grouped by root and relative path with 1-based lines and UTF-8 byte columns. If updating is true, retry after edits settle. If hasMore is true, repeat the arguments plus cursor=nextCursor. No regex or semantic resolution. Check coverage for skipped or lossy files.",
         "annotations": { "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false },
@@ -47,7 +47,13 @@ fn definition(roots: &[Root]) -> Value {
                 "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR,"description":"Opaque continuation for the same query and index generation."}
             }
         }
-    })
+    });
+    // An idle desktop owner still accepts MCP handshakes. JSON Schema does
+    // not allow an empty enum, and no directories are searchable yet.
+    if roots.is_empty() {
+        definition["inputSchema"]["properties"]["root"] = json!({"type":"string"});
+    }
+    definition
 }
 
 pub(super) struct Call {
@@ -89,7 +95,7 @@ pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
         SearchError::Timeout => "timeout",
         SearchError::Cursor => "invalid_cursor",
         SearchError::Invalid(_) => "invalid_arguments",
-        SearchError::Unavailable => "unavailable",
+        SearchError::Unavailable | SearchError::Inactive => "unavailable",
         SearchError::Cancelled => "cancelled",
         SearchError::TooLarge => "response_too_large",
     };
@@ -137,7 +143,7 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
             return Action::Reply(error(&id, -32602, "Missing client capabilities"));
         }
     }
-    let data = match method {
+    let mut data = match method {
         "initialize" if !modern => {
             let version = params["protocolVersion"]
                 .as_str()
@@ -182,5 +188,10 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
         "prompts/list" if !modern => json!({"prompts":[]}),
         _ => return Action::Reply(error(&id, -32601, "Method not found")),
     };
+    if modern && matches!(method, "server/discover" | "tools/list") {
+        // The desktop host can switch roots while a client is connected.
+        data["ttlMs"] = json!(0);
+        data["cacheScope"] = json!("private");
+    }
     Action::Reply(result(&id, modern, data))
 }

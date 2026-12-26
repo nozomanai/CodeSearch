@@ -219,6 +219,8 @@ fn handshake_list_query_paginate_and_close() {
     client.write(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
     let tools = client.read();
     assert_eq!(tools["id"], "list");
+    assert!(tools["result"].get("ttlMs").is_none());
+    assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["name"], "search_source");
@@ -248,16 +250,26 @@ fn modern_discovery_and_version_errors() {
     let meta = client.read();
     assert_eq!(meta["result"]["resultType"], "complete");
     assert_eq!(meta["result"]["supportedVersions"][0], "2026-07-28");
+    assert_eq!(meta["result"]["ttlMs"], 0);
+    assert_eq!(meta["result"]["cacheScope"], "private");
     assert_eq!(
         meta["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "codesearch"
     );
+    request["method"] = json!("tools/list");
+    client.write(&request);
+    let tools = client.read();
+    assert_eq!(tools["result"]["tools"][0]["name"], "search_source");
+    assert_eq!(tools["result"]["ttlMs"], 0);
+    assert_eq!(tools["result"]["cacheScope"], "private");
     request["method"] = json!("tools/call");
     request["params"]["name"] = json!("search_source");
     request["params"]["arguments"] = json!({"query":"one","wholeWord":true});
     client.write(&request);
     let reply = client.read();
     assert_eq!(reply["result"]["resultType"], "complete");
+    assert!(reply["result"].get("ttlMs").is_none());
+    assert!(reply["result"].get("cacheScope").is_none());
     assert_eq!(content(&reply)["returnedMatches"], 1);
     request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
     client.write(&request);

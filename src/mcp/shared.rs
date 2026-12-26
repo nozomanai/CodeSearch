@@ -4,18 +4,18 @@ use crate::{Config, Service};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{self, BufReader, Read, Write},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 use tokio::{
-    net::windows::named_pipe::{ClientOptions, ServerOptions},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
 use tokio_util::io::SyncIoBridge;
 
-const MAX_CLIENTS: usize = 8;
+pub const MAX_CLIENTS: usize = 8;
 
 fn address(name: &str) -> Result<String> {
     ensure!(
@@ -38,48 +38,122 @@ fn runtime() -> io::Result<Runtime> {
 /// Start one explicit foreground owner. The OS closes all pipe instances
 /// when it exits. No endpoint file, port or daemon is created.
 pub fn host(config: Config, name: &str) -> Result<()> {
-    let addr = address(name)?;
-    let rt = runtime()?;
-    let result = rt.block_on(async {
+    let host = LocalHost::bind(name)?;
+    host.set_service(Some(Arc::new(Service::start(config)?)));
+    eprintln!("codesearch: local pipe '{name}' listening");
+    host.wait()
+}
+
+type Current = Arc<Mutex<Option<Arc<Service>>>>;
+
+/// A running endpoint whose directory set can be replaced without dropping
+/// connected bridges. Idle clients never retain old services or snapshots.
+pub struct LocalHost {
+    current: Current,
+    slots: Arc<Semaphore>,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+    runtime: Option<Runtime>,
+}
+
+impl LocalHost {
+    pub fn bind(name: &str) -> Result<Self> {
+        let addr = address(name)?;
+        let rt = runtime()?;
         let mut options = ServerOptions::new();
         options
             .first_pipe_instance(true)
             .reject_remote_clients(true);
-        let mut listener = options.create(&addr).with_context(|| {
+        let listener = {
+            let _guard = rt.enter();
+            options.create(&addr)
+        }
+        .with_context(|| {
             format!("cannot own pipe '{name}'; another host may already be running")
         })?;
         options.first_pipe_instance(false);
-        let service = Arc::new(Service::start(config)?);
         let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
-        eprintln!("codesearch: local pipe '{name}' listening");
-        loop {
-            listener.connect().await?;
-            let next = options.create(&addr)?;
-            let pipe = std::mem::replace(&mut listener, next);
-            // An extra connection must not sit forever waiting for an idle
-            // long-lived client to release a permit.
-            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-                eprintln!("codesearch: shared connection limit reached");
-                continue;
-            };
-            let service = Arc::clone(&service);
-            tokio::task::spawn_blocking(move || {
-                let _slot = slot;
-                let (rx, tx) = tokio::io::split(pipe);
-                let reader = BufReader::new(FramedInput {
-                    reader: SyncIoBridge::new(rx),
-                    done: false,
-                });
-                if let Err(e) = super::run(reader, SyncIoBridge::new(tx), &service)
-                    && e.kind() != io::ErrorKind::BrokenPipe
-                {
-                    eprintln!("codesearch: client disconnected: {e}");
-                }
-            });
+        let current = Current::default();
+        let task = rt.spawn(listen(
+            addr,
+            options,
+            listener,
+            Arc::clone(&current),
+            Arc::clone(&slots),
+        ));
+        Ok(Self {
+            current,
+            slots,
+            task,
+            runtime: Some(rt),
+        })
+    }
+
+    pub fn set_service(&self, service: Option<Arc<Service>>) {
+        let previous = std::mem::replace(&mut *self.current.lock().expect("host service"), service);
+        drop(previous);
+    }
+
+    pub fn clients(&self) -> usize {
+        MAX_CLIENTS - self.slots.available_permits()
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    fn wait(mut self) -> Result<()> {
+        self.runtime
+            .as_ref()
+            .expect("running host")
+            .block_on(&mut self.task)??;
+        Ok(())
+    }
+}
+
+impl Drop for LocalHost {
+    fn drop(&mut self) {
+        // An idle bridge can be blocked on input. Never make shutdown wait for it.
+        self.set_service(None);
+        self.task.abort();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
         }
-    });
-    rt.shutdown_background();
-    result
+    }
+}
+
+async fn listen(
+    addr: String,
+    options: ServerOptions,
+    mut listener: NamedPipeServer,
+    current: Current,
+    slots: Arc<Semaphore>,
+) -> io::Result<()> {
+    loop {
+        listener.connect().await?;
+        let next = options.create(&addr)?;
+        let pipe = std::mem::replace(&mut listener, next);
+        // An extra connection must not sit forever waiting for an idle
+        // long-lived client to release a permit.
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            eprintln!("codesearch: shared connection limit reached");
+            continue;
+        };
+        let current = Arc::clone(&current);
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let (rx, tx) = tokio::io::split(pipe);
+            let reader = BufReader::new(FramedInput {
+                reader: SyncIoBridge::new(rx),
+                done: false,
+            });
+            if let Err(e) = super::run(reader, SyncIoBridge::new(tx), || {
+                current.lock().expect("host service").clone()
+            }) && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                eprintln!("codesearch: client disconnected: {e}");
+            }
+        });
+    }
 }
 
 /// Byte-mode named pipes have no half-close. Raw NUL is not legal JSON, so

@@ -125,6 +125,8 @@ pub enum SearchError {
     Building,
     #[error("Index writer unavailable. See server stderr and restart.")]
     Unavailable,
+    #[error("No active index. Add a directory or start indexing in the CodeSearch panel.")]
+    Inactive,
     #[error("One result cannot fit the response budget. Shorten the path or query.")]
     TooLarge,
 }

@@ -1,9 +1,11 @@
 //! A single background writer publishes immutable snapshots. Holding the state
 //! lock only long enough to clone an Arc keeps a save out of the query path.
+mod progress;
 mod watch;
+pub(crate) use progress::Progress;
 
 use crate::{
-    Config, IndexStats, SearchError, SearchRequest,
+    Config, IndexStats, RootStats, SearchError, SearchRequest,
     index::Snapshot,
     search::{self, Budget, Page, cursor::Cursors},
     source::Catalog,
@@ -17,17 +19,42 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const SEARCH_TIMEOUT: Duration = Duration::from_millis(750);
 const INITIAL_WAIT: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Clone)]
+pub enum IndexStatus {
+    Scanning { found: usize },
+    Reading { done: usize, total: usize },
+    Building { done: usize, total: usize },
+    Ready(IndexReport),
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexReport {
+    pub stats: IndexStats,
+    /// Same order as Service::roots(), including empty directories.
+    pub roots: Vec<RootStats>,
+    pub initial_build: Duration,
+    pub published: SystemTime,
+    pub updating: bool,
+}
+
+impl IndexReport {
+    pub fn payload_bytes(&self) -> usize {
+        self.roots.iter().map(RootStats::payload_bytes).sum()
+    }
+}
+
 #[derive(Default)]
 enum Stage {
     #[default]
     Starting,
-    Ready(Arc<Snapshot>),
+    Ready(Arc<Snapshot>, IndexReport),
     Failed,
 }
 
@@ -36,6 +63,7 @@ struct Publication {
     state: Mutex<Stage>,
     changed: Condvar,
     pending: Arc<AtomicUsize>,
+    progress: Progress,
 }
 
 impl Publication {
@@ -54,7 +82,7 @@ impl Publication {
             .expect("state poisoned");
         match &*state {
             Stage::Starting => Err(SearchError::Building),
-            Stage::Ready(snapshot) => Ok(Arc::clone(snapshot)),
+            Stage::Ready(snapshot, _) => Ok(Arc::clone(snapshot)),
             Stage::Failed => Err(SearchError::Unavailable),
         }
     }
@@ -65,6 +93,7 @@ pub struct Service {
     publication: Arc<Publication>,
     cursors: Cursors,
     stop: Sender<()>,
+    writer: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Service {
@@ -79,24 +108,26 @@ impl Service {
         let publication = Arc::new(Publication::default());
         let config = Arc::new(config);
         let (stop, rx) = bounded(1);
-        let service = Self {
-            config: Arc::clone(&config),
-            publication: Arc::clone(&publication),
-            cursors: Cursors::default(),
-            stop,
-        };
-        thread::Builder::new()
+        let writer_config = Arc::clone(&config);
+        let target = Arc::clone(&publication);
+        let writer = thread::Builder::new()
             .name("codesearch-writer".into())
             .spawn(move || {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                    writer(&config, &pool, &publication, rx)
+                    writer(&writer_config, &pool, &target, rx)
                 }));
                 if result.is_err() {
-                    publication.publish(Stage::Failed);
+                    target.publish(Stage::Failed);
                 }
             })
             .context("start index writer")?;
-        Ok(service)
+        Ok(Self {
+            config,
+            publication,
+            cursors: Cursors::default(),
+            stop,
+            writer: Mutex::new(Some(writer)),
+        })
     }
 
     pub fn roots(&self) -> &[crate::Root] {
@@ -105,6 +136,36 @@ impl Service {
 
     pub fn wait_ready(&self, timeout: Duration) -> Result<IndexStats, SearchError> {
         self.publication.acquire(timeout).map(|s| s.stats.clone())
+    }
+
+    /// Never wait for indexing, rescan files, or keep the underlying snapshot alive.
+    pub fn status(&self) -> IndexStatus {
+        let state = self.publication.state.lock().expect("state poisoned");
+        match &*state {
+            Stage::Starting => self.publication.progress.status(),
+            Stage::Ready(_, report) => {
+                let mut report = report.clone();
+                report.updating = self.publication.pending.load(Ordering::Acquire) != 0;
+                IndexStatus::Ready(report)
+            }
+            Stage::Failed => IndexStatus::Failed,
+        }
+    }
+
+    /// For an in-process owner switching directories. Call from a background
+    /// thread to release the old catalog and index before starting the next one.
+    /// Ordinary process/stdio shutdown still uses non-blocking Drop.
+    pub fn shutdown(&self) {
+        self.request_stop();
+        if let Some(thread) = self.writer.lock().expect("writer lock").take() {
+            let _ = thread.join();
+        }
+        self.publication.publish(Stage::Failed);
+    }
+
+    fn request_stop(&self) {
+        self.publication.progress.stop();
+        let _ = self.stop.try_send(());
     }
 
     pub fn search(&self, request: SearchRequest) -> Result<Page, SearchError> {
@@ -144,7 +205,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         // In particular, a client closing stdin during a large cold build
         // must not wait for that build to finish before the process can exit.
-        let _ = self.stop.try_send(());
+        self.request_stop();
     }
 }
 
@@ -160,20 +221,42 @@ fn writer(
         .watch
         .then(|| watch::Events::start(config, Arc::clone(&publication.pending)));
     let mut catalog = Catalog::default();
-    pool.install(|| catalog.scan(config, false));
+    let progress = &publication.progress;
+    pool.install(|| catalog.scan(config, false, progress));
     let mut previous: Option<Arc<Snapshot>> = None;
+    let mut initial_build = Duration::ZERO;
     loop {
-        if stop.try_recv().is_ok() {
+        if progress.stopped() {
             return;
         }
         let (docs, coverage) = catalog.documents();
-        let next = pool
-            .install(|| Snapshot::build(&docs, coverage, events.is_some(), previous.as_deref()));
+        let next = pool.install(|| {
+            Snapshot::build(
+                &docs,
+                coverage,
+                events.is_some(),
+                previous.as_deref(),
+                progress,
+            )
+        });
         drop(docs);
+        if progress.stopped() {
+            return;
+        }
         if let Some(next) = next {
             let first = previous.is_none();
             let next = Arc::new(next);
-            publication.publish(Stage::Ready(Arc::clone(&next)));
+            if first {
+                initial_build = start.elapsed();
+            }
+            let report = IndexReport {
+                stats: next.stats.clone(),
+                roots: next.root_stats(config.roots().len()),
+                initial_build,
+                published: SystemTime::now(),
+                updating: false,
+            };
+            publication.publish(Stage::Ready(Arc::clone(&next), report));
             if first {
                 eprintln!(
                     "codesearch: ready in {} ms {}",
@@ -195,10 +278,10 @@ fn writer(
             };
             let changed = pool.install(|| match batch {
                 watch::Batch::Rescan { force } => {
-                    catalog.scan(config, force);
+                    catalog.scan(config, force, progress);
                     true
                 }
-                watch::Batch::Paths(paths) => catalog.apply(config, &paths),
+                watch::Batch::Paths(paths) => catalog.apply(config, &paths, progress),
             });
             if changed {
                 break;

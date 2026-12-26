@@ -1,6 +1,7 @@
 //! Immutable search snapshots, shared between independent requests.
 //! Segments keep stable path boundaries so inserting a file in the first
 //! directory never shifts every posting in the remaining directories.
+use crate::service::Progress;
 use crate::source::{Coverage, Document};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -22,6 +23,22 @@ pub struct IndexStats {
     pub posting_bytes: usize,
     pub coverage: Coverage,
     pub watching: bool,
+}
+
+/// Payload sizes, excluding dictionary buckets, paths and allocator overhead.
+/// Index segments never span more than one root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootStats {
+    pub files: usize,
+    pub source_bytes: usize,
+    pub posting_bytes: usize,
+    pub short_term_bytes: usize,
+}
+
+impl RootStats {
+    pub fn payload_bytes(&self) -> usize {
+        self.source_bytes + self.posting_bytes + self.short_term_bytes
+    }
 }
 
 pub(crate) struct Snapshot {
@@ -222,6 +239,19 @@ fn split<'a>(mut docs: &'a [Arc<Document>], plans: &mut Vec<Plan<'a>>, editing: 
 }
 
 impl Snapshot {
+    pub fn root_stats(&self, count: usize) -> Vec<RootStats> {
+        let mut roots = vec![RootStats::default(); count];
+        for segment in &self.segments {
+            let root = &mut roots[segment.root()];
+            root.files += segment.docs.len();
+            root.source_bytes += segment.source_bytes;
+            root.posting_bytes += segment.posting_count * size_of::<u16>();
+            root.short_term_bytes +=
+                size_of_val(&segment.short.bytes) + size_of_val(segment.short.pairs.as_ref());
+        }
+        roots
+    }
+
     /// A None result means the previous snapshot is still current. In that
     /// case cursors remain valid, including after harmless timestamp changes.
     pub fn build(
@@ -229,6 +259,7 @@ impl Snapshot {
         coverage: Coverage,
         watching: bool,
         previous: Option<&Self>,
+        progress: &Progress,
     ) -> Option<Self> {
         let mut plans = Vec::new();
         let mut rest = docs;
@@ -267,13 +298,22 @@ impl Snapshot {
             return None;
         }
 
-        let segments: Vec<_> = plans
+        progress.building(docs.len());
+        let segments: Option<Vec<_>> = plans
             .into_par_iter()
-            .map(|p| match p {
-                Plan::Keep(segment) => segment,
-                Plan::Build(batch) => Arc::new(Segment::build(batch)),
+            .map(|p| {
+                if progress.stopped() {
+                    return None;
+                }
+                let segment = match p {
+                    Plan::Keep(segment) => segment,
+                    Plan::Build(batch) => Arc::new(Segment::build(batch)),
+                };
+                progress.indexed(segment.docs.len());
+                Some(segment)
             })
             .collect();
+        let segments = segments?;
         let posting_count = segments.iter().map(|s| s.posting_count).sum();
         let stats = IndexStats {
             generation: previous.map_or(1, |s| s.stats.generation + 1),
@@ -293,6 +333,16 @@ impl Snapshot {
 mod tests {
     use super::*;
     use crate::source::Key;
+
+    fn build(docs: &[Arc<Document>], previous: Option<&Snapshot>) -> Option<Snapshot> {
+        Snapshot::build(
+            docs,
+            Coverage::default(),
+            true,
+            previous,
+            &Progress::default(),
+        )
+    }
 
     fn doc(name: &str, text: &str) -> Arc<Document> {
         Arc::new(Document {
@@ -347,7 +397,7 @@ mod tests {
         let mut snapshot = None;
         for i in 0..64 {
             files.push(doc(&format!("F{i:03}.cpp"), "code"));
-            snapshot = Snapshot::build(&files, Coverage::default(), true, snapshot.as_ref());
+            snapshot = build(&files, snapshot.as_ref());
             assert_eq!(snapshot.as_ref().unwrap().stats.segments, 1);
         }
     }
@@ -357,10 +407,10 @@ mod tests {
         let mut files: Vec<_> = (0..MAX_FILES + 1)
             .map(|n| doc(&format!("b{n:04}.h"), "text"))
             .collect();
-        let old = Snapshot::build(&files, Coverage::default(), true, None).unwrap();
-        assert!(Snapshot::build(&files, Coverage::default(), true, Some(&old)).is_none());
+        let old = build(&files, None).unwrap();
+        assert!(build(&files, Some(&old)).is_none());
         files.insert(0, doc("a.cpp", "new"));
-        let new = Snapshot::build(&files, Coverage::default(), true, Some(&old)).unwrap();
+        let new = build(&files, Some(&old)).unwrap();
         assert!(Arc::ptr_eq(
             old.segments.last().unwrap(),
             new.segments.last().unwrap()
@@ -376,14 +426,14 @@ mod tests {
             text: "engine".into(),
         });
         let mut files = [doc("project.cpp", "one"), engine];
-        let old = Snapshot::build(&files, Coverage::default(), true, None).unwrap();
+        let old = build(&files, None).unwrap();
         assert_eq!(old.segments.len(), 2);
         files[0] = doc("project.cpp", "two");
-        let next = Snapshot::build(&files, Coverage::default(), true, Some(&old)).unwrap();
+        let next = build(&files, Some(&old)).unwrap();
         assert!(Arc::ptr_eq(&old.segments[1], &next.segments[1]));
         let mut appended = files.to_vec();
         appended.insert(1, doc("z.cpp", "appended"));
-        let next = Snapshot::build(&appended, Coverage::default(), true, Some(&next)).unwrap();
+        let next = build(&appended, Some(&next)).unwrap();
         assert_eq!(next.segments.len(), 2);
         assert!(Arc::ptr_eq(&old.segments[1], &next.segments[1]));
     }

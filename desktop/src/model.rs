@@ -1,0 +1,367 @@
+//! Persistent directory selection and the single, in-process index owner.
+//! No filesystem operations or potentially long teardown on the window thread.
+use anyhow::{Context, Result, bail, ensure};
+use codesearch::{Config, IndexReport, IndexStatus, Service, mcp::shared::LocalHost};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
+
+pub const PIPE: &str = "desktop";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Directory {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub engine: bool,
+    #[serde(skip)]
+    pub root: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Settings {
+    directories: Vec<Directory>,
+    #[serde(default)]
+    stopped: bool,
+}
+
+pub enum Change {
+    Restore,
+    Add(Vec<PathBuf>, bool),
+    Remove(usize),
+    SwitchType(usize),
+    Stop,
+    Rebuild,
+}
+
+impl Settings {
+    fn load(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("配置格式有误，请检查 {}", path.display())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).with_context(|| format!("无法读取 {}", path.display())),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        fs::create_dir_all(path.parent().context("无效的配置路径")?)?;
+        let tmp = path.with_extension("json.tmp");
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    fn change(&mut self, change: Change) -> Result<()> {
+        match change {
+            Change::Restore => {}
+            Change::Add(paths, engine) => {
+                ensure!(!paths.is_empty(), "请选择文件夹。");
+                for path in paths {
+                    ensure!(path.is_dir(), "请选择有效的文件夹。\n{}", path.display());
+                    let path = dunce::canonicalize(&path)?;
+                    ensure!(path.to_str().is_some(), "目录名称无法保存为 UTF-8。");
+                    self.directories.push(Directory { path, engine, root: None });
+                }
+                self.stopped = false;
+            }
+            Change::Remove(i) => {
+                ensure!(i < self.directories.len(), "目录已移除。");
+                self.directories.remove(i);
+                self.stopped &= !self.directories.is_empty();
+            }
+            Change::SwitchType(i) => {
+                let dir = self.directories.get_mut(i).context("目录已移除。")?;
+                dir.engine = !dir.engine;
+            }
+            Change::Stop => self.stopped = true,
+            Change::Rebuild => self.stopped = false,
+        }
+        self.directories.sort_by_key(|dir| dir.engine);
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<Option<Config>> {
+        let mut projects = Vec::new();
+        let mut engines = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for dir in &mut self.directories {
+            dir.root = None;
+            ensure!(dir.path.is_absolute(), "目录必须是绝对路径。\n{}", dir.path.display());
+            let key = PathBuf::from(dir.path.to_string_lossy().to_lowercase());
+            ensure!(
+                !seen.iter().any(|p| key.starts_with(p) || p.starts_with(&key)),
+                "目录已添加，或与已有目录存在包含关系。\n{}", dir.path.display()
+            );
+            seen.push(key);
+            // Disconnected drives must not make the other directories unusable.
+            if !dir.path.is_dir() {
+                continue;
+            }
+            dir.root = Some(projects.len() + engines.len());
+            let dest = if dir.engine { &mut engines } else { &mut projects };
+            dest.push(dir.path.clone());
+        }
+        // Config::new([], []) defaults to cwd for CLI use only.
+        if self.stopped || projects.is_empty() && engines.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Config::new(projects, engines).context("无法载入目录，请检查路径和访问权限。")?))
+    }
+}
+
+#[derive(Default, Clone)]
+struct Session {
+    settings: Settings,
+    service: Option<Arc<Service>>,
+    host: Option<Arc<LocalHost>>,
+    problem: Option<String>,
+}
+
+impl Session {
+    fn apply(mut self, path: &Path, pipe: &str, change: Change) -> Result<Self> {
+        let restore = matches!(change, Change::Restore);
+        if restore {
+            self.settings = Settings::load(path)?;
+        }
+        let save = !restore && (!matches!(change, Change::Rebuild) || self.settings.stopped);
+        self.settings.change(change)?;
+        let config = self.settings.prepare()?;
+        if save {
+            self.settings.save(path)
+                .with_context(|| format!("无法保存目录配置。\n{}", path.display()))?;
+        }
+        // Validation and persistence above are transactional with respect to
+        // the running service. A bad selection must not interrupt searches.
+        self.problem = None;
+        if let Some(host) = &self.host {
+            host.set_service(None);
+        }
+        if let Some(service) = self.service.take() {
+            service.shutdown();
+        }
+        if self.host.as_ref().is_none_or(|h| !h.is_running()) {
+            self.host = match LocalHost::bind(pipe) {
+                Ok(host) => Some(Arc::new(host)),
+                Err(err) => {
+                    self.problem = Some(format!("MCP 管道不可用，请检查是否已被占用。\n{err:#}"));
+                    None
+                }
+            };
+        }
+        if let Some(config) = config {
+            match Service::start(config) {
+                Ok(service) => {
+                    let service = Arc::new(service);
+                    if let Some(host) = &self.host {
+                        host.set_service(Some(Arc::clone(&service)));
+                    }
+                    self.service = Some(service);
+                }
+                Err(err) => self.problem = Some(format!("索引启动失败。\n{err:#}")),
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Default)]
+pub struct Controller {
+    session: Session,
+    pending: Option<Receiver<Result<Session>>>,
+    restore_failed: bool,
+    pub status: Option<IndexStatus>,
+    pub clients: usize,
+}
+
+impl Controller {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn directories(&self) -> &[Directory] {
+        &self.session.settings.directories
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.session.settings.stopped
+    }
+
+    pub fn running(&self) -> bool {
+        self.session.service.is_some()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.session.host.as_ref().is_some_and(|host| host.is_running())
+    }
+
+    pub fn problem(&self) -> Option<&str> {
+        self.session.problem.as_deref()
+    }
+
+    pub fn name(&self, dir: &Directory) -> String {
+        let root = dir.root.and_then(|i| self.session.service.as_ref()?.roots().get(i));
+        root.map(|r| r.name.clone()).unwrap_or_else(|| {
+            dir.path.file_name().unwrap_or(dir.path.as_os_str()).to_string_lossy().into_owned()
+        })
+    }
+
+    pub fn report(&self) -> Option<&IndexReport> {
+        if let Some(IndexStatus::Ready(report)) = &self.status { Some(report) } else { None }
+    }
+
+    pub fn submit(&mut self, change: Change) -> Result<()> {
+        ensure!(!self.busy(), "正在切换索引，请稍候。");
+        if self.restore_failed && !matches!(change, Change::Restore) {
+            bail!("为保留原有配置，请修复设置文件后重启面板。");
+        }
+        let session = self.session.clone();
+        let path = PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到本地应用数据目录。")?)
+            .join("CodeSearch").join("panel.json");
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.restore_failed = matches!(change, Change::Restore);
+        thread::Builder::new().name("codesearch-control".into()).spawn(move || {
+            let _ = tx.send(session.apply(&path, PIPE, change));
+        })?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+
+    /// Called by a UI timer, disabled while the panel is in the notification area.
+    pub fn refresh(&mut self) -> Result<()> {
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("索引管理线程已退出。")),
+            };
+            self.pending = None;
+            self.session = result?;
+            self.restore_failed = false;
+        }
+        self.status = self.session.service.as_ref().map(|s| s.status());
+        self.clients = self.session.host.as_ref().map_or(0, |host| host.clients());
+        Ok(())
+    }
+}
+
+pub fn client_config(toml: bool) -> String {
+    let path = env::current_exe().unwrap_or_else(|_| "CodeSearchPanel.exe".into());
+    let exe = dunce::simplified(&path).to_string_lossy().replace('\\', "/");
+    let quoted = serde_json::Value::String(exe);
+    if toml {
+        format!("[mcp_servers.codesearch]\ncommand = {quoted}\nargs = [\"connect\", \"{PIPE}\"]")
+    } else {
+        format!(r#"{{
+  "mcpServers": {{
+    "codesearch": {{
+      "command": {quoted},
+      "args": ["connect", "{PIPE}"]
+    }}
+  }}
+}}"#)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codesearch::SearchRequest;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    #[test]
+    fn edit_restore_and_stop_only_persist_the_directory_selection() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("app/panel.json");
+        let game = tmp.path().join("角色 项目");
+        let engine = tmp.path().join("engine");
+        fs::create_dir(&game).unwrap();
+        fs::create_dir(&engine).unwrap();
+        fs::write(game.join("code.cpp"), "OnlyInMemory").unwrap();
+        let pipe = format!("edit-test-{}", std::process::id());
+        let apply = |s: Session, change| s.apply(&file, &pipe, change).unwrap();
+        let initial = apply(Session::default(), Change::Restore);
+        assert!(initial.service.is_none());
+        assert!(!file.exists());
+        let session = apply(initial, Change::Add(vec![engine.clone(), game.clone()], false));
+        let session = apply(session, Change::SwitchType(0));
+        let service = session.service.as_ref().unwrap();
+        assert_eq!(service.wait_ready(Duration::from_secs(5)).unwrap().files, 1);
+        assert!(!service.roots()[0].engine);
+        assert!(service.roots()[1].engine);
+        assert_eq!(service.roots()[0].name, "角色 项目");
+        let before = fs::read_to_string(&file).unwrap();
+        assert!(!before.contains("OnlyInMemory"));
+        assert!(!before.contains("\"root\""));
+        // Duplicate and nested directory edits fail before saving or teardown.
+        for invalid in [game.clone(), tmp.path().into()] {
+            assert!(session.clone().apply(&file, &pipe, Change::Add(vec![invalid], false)).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
+            assert_eq!(service.search(SearchRequest::new("OnlyInMemory")).unwrap().returned_matches, 1);
+        }
+        let stopped = apply(session, Change::Stop);
+        assert!(stopped.service.is_none());
+        assert!(Settings::load(&file).unwrap().stopped);
+        let restored = apply(stopped, Change::Restore);
+        assert!(restored.service.is_none());
+        let resumed = apply(restored, Change::Rebuild);
+        let service = resumed.service.as_ref().unwrap();
+        assert_eq!(service.wait_ready(Duration::from_secs(5)).unwrap().files, 1);
+        let restored = apply(resumed, Change::Restore);
+        assert_eq!(restored.service.as_ref().unwrap().roots().len(), 2);
+        let no_dirs = apply(apply(restored, Change::Remove(0)), Change::Remove(0));
+        assert!(no_dirs.service.is_none());
+        assert!(Settings::load(&file).unwrap().directories.is_empty());
+        assert_eq!(fs::read_to_string(game.join("code.cpp")).unwrap(), "OnlyInMemory");
+    }
+
+    #[test]
+    fn offline_drive_is_retained_without_falling_back_to_the_working_directory() {
+        let tmp = tempdir().unwrap();
+        let mut settings = Settings::default();
+        let missing = tmp.path().join("offline");
+        settings.directories.push(Directory {path: missing.clone(), engine:false, root:None});
+        assert!(settings.prepare().unwrap().is_none());
+        assert_eq!(settings.directories.len(), 1);
+        let other = tmp.path().join("online");
+        fs::create_dir(&other).unwrap();
+        settings.change(Change::Add(vec![other], true)).unwrap();
+        assert_eq!(settings.prepare().unwrap().unwrap().roots().len(), 1);
+        assert_eq!(settings.directories[0].root, None);
+        assert_eq!(settings.directories[1].root, Some(0));
+        fs::create_dir(missing).unwrap();
+        assert_eq!(settings.prepare().unwrap().unwrap().roots().len(), 2);
+        assert_eq!(settings.directories[1].root, Some(1));
+    }
+
+    #[test]
+    fn malformed_settings_cannot_replace_the_saved_file_on_restore() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("panel.json");
+        fs::write(&file, "bad config").unwrap();
+        assert!(Session::default().apply(&file, "test", Change::Restore).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "bad config");
+    }
+
+    #[test]
+    fn json_and_toml_use_the_same_executable_and_endpoint() {
+        let json: serde_json::Value = serde_json::from_str(&client_config(false)).unwrap();
+        let entry = &json["mcpServers"]["codesearch"];
+        assert_eq!(entry["args"], serde_json::json!(["connect", PIPE]));
+        assert!(Path::new(entry["command"].as_str().unwrap()).is_file());
+        let toml = client_config(true);
+        assert!(toml.contains(&format!("command = {}", entry["command"])));
+        assert!(toml.contains(&format!("args = [\"connect\", \"{PIPE}\"]")));
+    }
+}

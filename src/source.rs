@@ -1,6 +1,7 @@
 //! Filesystem boundary. Only the index writer owns a Catalog.
 //! Readers hold immutable documents, never open paths supplied by a caller.
 use crate::config::{Config, is_link};
+use crate::service::Progress;
 use encoding_rs::{UTF_16BE, UTF_16LE};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -127,7 +128,7 @@ pub(crate) struct Catalog {
 impl Catalog {
     /// Initial build, directory reconciliation and recovery after event loss.
     /// Ordinary periodic checks reuse files with unchanged size and modification time.
-    pub fn scan(&mut self, config: &Config, force: bool) {
+    pub fn scan(&mut self, config: &Config, force: bool, progress: &Progress) {
         let mut tasks = Vec::new();
         let mut directories = HashSet::new();
         let mut errors = 0;
@@ -147,6 +148,9 @@ impl Catalog {
                             || entry.metadata().is_ok_and(|m| !is_link(&m)))
                 });
             for item in walk {
+                if progress.stopped() {
+                    return;
+                }
                 let entry = match item {
                     Ok(e) => e,
                     Err(e) => {
@@ -178,11 +182,16 @@ impl Catalog {
                     }
                 };
                 tasks.push((Key::new(i, root.engine, &s), Stamp::from(&meta)));
+                progress.found(tasks.len());
             }
         }
-        let loaded: Vec<_> = tasks
+        progress.reading();
+        let loaded: Option<Vec<_>> = tasks
             .into_par_iter()
             .map(|(key, stamp)| {
+                if progress.stopped() {
+                    return None;
+                }
                 let previous = self.entries.get(&key);
                 let entry = if let Some(old) = previous.filter(|old| {
                     !force
@@ -194,9 +203,11 @@ impl Catalog {
                 } else {
                     load(config, &key, stamp, previous)
                 };
-                (key, entry)
+                progress.loaded();
+                Some((key, entry))
             })
             .collect();
+        let Some(loaded) = loaded else { return };
         self.entries = loaded.into_iter().collect();
         self.directories = directories;
         self.walk_errors = errors;
@@ -204,10 +215,18 @@ impl Catalog {
 
     /// Edits re-read even if size and timestamp did not change. Renames are a
     /// removal and an insertion. A moved directory may contain unseen files.
-    pub fn apply(&mut self, config: &Config, paths: &HashSet<PathBuf>) -> bool {
+    pub fn apply(
+        &mut self,
+        config: &Config,
+        paths: &HashSet<PathBuf>,
+        progress: &Progress,
+    ) -> bool {
         let mut reconcile = false;
         let mut changed = false;
         for path in paths {
+            if progress.stopped() {
+                return false;
+            }
             let Some((i, root, rel)) = config
                 .roots
                 .iter()
@@ -256,7 +275,7 @@ impl Catalog {
             }
         }
         if reconcile {
-            self.scan(config, false);
+            self.scan(config, false, progress);
         }
         changed || reconcile
     }

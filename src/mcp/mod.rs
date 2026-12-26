@@ -3,7 +3,7 @@ mod protocol;
 #[cfg(windows)]
 pub mod shared;
 
-use crate::{Service, service::SEARCH_TIMEOUT};
+use crate::{SearchError, Service, service::SEARCH_TIMEOUT};
 use crossbeam_channel::{Sender, bounded};
 use protocol::{Action, Call, error, failure, tool_result};
 use serde_json::Value;
@@ -88,13 +88,16 @@ impl<W: Write> Connection<W> {
         }
     }
 
-    fn execute(&self, service: &Service, job: Job) -> io::Result<()> {
+    fn execute(&self, service: Option<&Service>, job: Job) -> io::Result<()> {
         let Call {
             id,
             modern,
             request,
         } = job.call;
-        let response = match service.search_until(request, &job.cancelled, job.deadline) {
+        let result = service
+            .ok_or(SearchError::Inactive)
+            .and_then(|s| s.search_until(request, &job.cancelled, job.deadline));
+        let response = match result {
             Ok(page) => tool_result(&id, modern, serde_json::to_string(&page)?, false),
             Err(err) => failure(&id, modern, err),
         };
@@ -109,10 +112,16 @@ impl<W: Write> Connection<W> {
 /// Stdin stays responsive during searches. At EOF the queue drains before
 /// stdout closes. There are no sockets, listener threads or child processes.
 pub fn serve(service: Arc<Service>) -> io::Result<()> {
-    run(io::stdin().lock(), io::stdout(), &service)
+    run(io::stdin().lock(), io::stdout(), || {
+        Some(Arc::clone(&service))
+    })
 }
 
-fn run(mut input: impl BufRead, output: impl Write + Send, service: &Service) -> io::Result<()> {
+fn run(
+    mut input: impl BufRead,
+    output: impl Write + Send,
+    current: impl Fn() -> Option<Arc<Service>> + Sync,
+) -> io::Result<()> {
     let connection = Connection {
         output: Mutex::new(output),
         pending: Mutex::new(HashMap::new()),
@@ -122,7 +131,7 @@ fn run(mut input: impl BufRead, output: impl Write + Send, service: &Service) ->
         for _ in 0..WORKERS {
             scope.spawn(|| {
                 while let Ok(job) = rx.recv() {
-                    if connection.execute(service, job).is_err() {
+                    if connection.execute(current().as_deref(), job).is_err() {
                         break;
                     }
                 }
@@ -152,7 +161,9 @@ fn run(mut input: impl BufRead, output: impl Write + Send, service: &Service) ->
                 continue;
             }
             let action = match serde_json::from_slice(&bytes) {
-                Ok(value) => protocol::dispatch(value, service.roots()),
+                Ok(value) => {
+                    protocol::dispatch(value, current().as_deref().map_or(&[], Service::roots))
+                }
                 Err(_) => Action::Reply(error(&Value::Null, -32700, "Parse error")),
             };
             connection.handle(action, &tx)?;
@@ -193,14 +204,14 @@ mod tests {
         let (tx, rx) = bounded(1);
         conn.handle(request(7), &tx).unwrap();
         conn.handle(Action::Cancel(json!(7)), &tx).unwrap();
-        conn.execute(&service, rx.recv().unwrap()).unwrap();
+        conn.execute(Some(&service), rx.recv().unwrap()).unwrap();
         assert!(conn.output.lock().unwrap().is_empty());
         assert!(conn.pending.lock().unwrap().is_empty());
 
         conn.handle(request(8), &tx).unwrap();
         let mut job = rx.recv().unwrap();
         job.deadline = Instant::now();
-        conn.execute(&service, job).unwrap();
+        conn.execute(Some(&service), job).unwrap();
         let reply: Value = serde_json::from_slice(&conn.output.lock().unwrap()).unwrap();
         assert_eq!(reply["id"], 8);
         assert_eq!(reply["result"]["isError"], true);

@@ -6,6 +6,11 @@ rust-version = "1.91"
 description = "Local, uncompressed in-memory source search over MCP stdio"
 publish = false
 
+[workspace]
+members = ["desktop"]
+default-members = [".", "desktop"]
+resolver = "3"
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }

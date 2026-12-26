@@ -1,5 +1,5 @@
 //! Exercises the real platform watcher, including save-by-rename.
-use codesearch::{Config, SearchError, SearchRequest, Service};
+use codesearch::{Config, IndexStatus, SearchError, SearchRequest, Service};
 use std::{
     fs, thread,
     time::{Duration, Instant},
@@ -19,6 +19,49 @@ fn until(mut condition: impl FnMut() -> bool) {
 
 fn hits(svc: &Service, q: &str) -> usize {
     svc.search(SearchRequest::new(q)).unwrap().returned_matches
+}
+
+#[test]
+fn reports_physical_payloads_per_root_without_keeping_old_snapshots() {
+    let game = tempdir().unwrap();
+    let engine = tempdir().unwrap();
+    let empty = tempdir().unwrap();
+    fs::create_dir(game.path().join("Plugins")).unwrap();
+    fs::write(game.path().join("a.cpp"), "abcabc").unwrap();
+    fs::write(game.path().join("Plugins/b.h"), "x").unwrap();
+    let file = engine.path().join("test.cpp");
+    fs::write(&file, "xyzxyz").unwrap();
+    let svc = Service::start(Config::new(
+        vec![game.path().into(), empty.path().into()], vec![engine.path().into()]
+    ).unwrap()).unwrap();
+    let stats = svc.wait_ready(Duration::from_secs(5)).unwrap();
+    let IndexStatus::Ready(report) = svc.status() else { panic!("expected ready index") };
+    assert_eq!(report.roots.len(), 3);
+    assert_eq!(report.roots[0].files, 2);
+    assert_eq!(report.roots[0].source_bytes, 7);
+    assert_eq!(report.roots[0].posting_bytes, 3 * 2);
+    assert_eq!(report.roots[0].short_term_bytes, 2 * (256 + 65536));
+    assert_eq!(report.roots[1].payload_bytes(), 0);
+    assert_eq!(report.roots[2].files, 1);
+    assert_eq!(report.payload_bytes(), stats.source_bytes + stats.posting_bytes + stats.segments * (256 + 65536));
+    fs::write(&file, "abc").unwrap();
+    until(|| matches!(svc.status(), IndexStatus::Ready(next)
+        if next.stats.generation > stats.generation && next.roots[2].source_bytes == 3));
+    // The UI's previous copy is independent of both the next publication and shutdown.
+    assert_eq!(report.roots[2].source_bytes, 6);
+    svc.shutdown();
+    assert!(matches!(svc.status(), IndexStatus::Failed));
+    assert!(matches!(svc.search(SearchRequest::new("abc")), Err(SearchError::Unavailable)));
+}
+
+#[test]
+fn shutdown_during_initial_scan_is_idempotent_and_cannot_republish() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("large.cpp"), "repeated code\n".repeat(300_000)).unwrap();
+    let svc = Service::start(Config::new(vec![root.path().into()], vec![]).unwrap()).unwrap();
+    svc.shutdown();
+    svc.shutdown();
+    assert!(matches!(svc.wait_ready(Duration::ZERO), Err(SearchError::Unavailable)));
 }
 
 #[test]
