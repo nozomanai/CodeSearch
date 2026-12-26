@@ -2,7 +2,7 @@
 //! Readers hold immutable documents, never open paths supplied by a caller.
 use crate::config::{Config, is_link};
 use crate::service::Progress;
-use encoding_rs::{UTF_16BE, UTF_16LE};
+use encoding_rs::{GBK, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
@@ -362,12 +362,64 @@ fn decode(bytes: Vec<u8>) -> Option<(String, bool)> {
     }
     let (mut text, lossy) = match String::from_utf8(bytes) {
         Ok(text) => (text, false),
-        Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
+        Err(err) => {
+            let bytes = err.as_bytes();
+            if !bytes.starts_with(b"\xef\xbb\xbf")
+                && let Some(text) = decode_legacy(bytes)
+            {
+                return Some((text, false));
+            }
+            (String::from_utf8_lossy(bytes).into_owned(), true)
+        }
     };
     if text.starts_with('\u{feff}') {
         text.drain(..3);
     }
     Some((text, lossy))
+}
+
+// Only called for invalid UTF-8 without a BOM. A successful single-byte
+// decode alone says almost nothing about the encoding of the input.
+fn decode_legacy(bytes: &[u8]) -> Option<String> {
+    let multibyte = bytes
+        .windows(2)
+        .any(|p| !p[0].is_ascii() && !p[1].is_ascii());
+    if multibyte {
+        // Don't reinterpret intact UTF-8 words in a partially damaged file.
+        if bytes
+            .split(u8::is_ascii)
+            .any(|run| !run.is_empty() && str::from_utf8(run).is_ok())
+        {
+            return None;
+        }
+        // A single pair could just be a truncated UTF-8 character.
+        let text = GBK.decode_without_bom_handling_and_without_replacement(bytes)?;
+        let adjacent_han = text
+            .split(|c| !matches!(c, '\u{4e00}'..='\u{9fff}'))
+            .any(|word| word.chars().nth(1).is_some());
+        return adjacent_han.then(|| text.into_owned());
+    }
+
+    // For isolated bytes look for common punctuation/symbols or an
+    // accented letter next to an ASCII letter, as in "Hervé" or "Würkner".
+    let mut western = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        match byte {
+            0..=0x7f => {}
+            0x85 | 0x91..=0x97 | 0xa0..=0xbf => western = true,
+            0xc0..=0xfd => {
+                western |= bytes[..i].last().is_some_and(u8::is_ascii_alphabetic)
+                    || bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic);
+            }
+            _ => return None,
+        }
+    }
+    if !western || !bytes.iter().any(u8::is_ascii_graphic) {
+        return None;
+    }
+    WINDOWS_1252
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|s| s.into_owned())
 }
 
 #[cfg(test)]
@@ -384,5 +436,37 @@ mod tests {
         assert_eq!(decode(vec![0xfe, 0xff, 0, 0x42]), Some(("B".into(), false)));
         assert_eq!(decode(vec![0x80]), Some(("\u{fffd}".into(), true)));
         assert_eq!(decode(vec![1, 0, 2]), None);
+    }
+
+    #[test]
+    fn legacy_source_preserves_western_punctuation_and_chinese_text() {
+        for (bytes, expected) in [
+            (b"// Herv\xe9 Drolon".as_slice(), "// Hervé Drolon"),
+            (b"// W\xfcrkner", "// Würkner"),
+            (b"// \xa9 Valve\n// \x95 don\x92t", "// © Valve\n// • don’t"),
+            (b"// \xc8\xc3\xcb\xfb \xc8\xe7\xcd\xbc", "// 让他 如图"),
+        ] {
+            assert_eq!(decode(bytes.to_vec()), Some((expected.into(), false)));
+            assert_eq!(
+                decode(expected.as_bytes().to_vec()),
+                Some((expected.into(), false))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_fallback_respects_boms_and_keeps_ambiguous_input_lossy() {
+        for (bytes, expected) in [
+            (b"\xef\xbb\xbfHerv\xe9".as_slice(), "Herv�"),
+            (b"\xff\xfeA\0B", "A�"),
+            (b"\x80AB", "�AB"),
+            (b"// bad \xff", "// bad �"),
+            (b"// bad \xc3(", "// bad �("),
+            (b"// truncated \xe2\x82", "// truncated �"),
+            (b"// caf\xc3\xa9 \xe9", "// café �"),
+        ] {
+            assert_eq!(decode(bytes.to_vec()), Some((expected.into(), true)));
+        }
+        assert_eq!(decode(b"// \xa9\0".to_vec()), None);
     }
 }

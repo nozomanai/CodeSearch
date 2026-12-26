@@ -22,6 +22,29 @@ fn hits(svc: &Service, q: &str) -> usize {
 }
 
 #[test]
+fn indexes_legacy_text_and_rechecks_encoding_on_edits() {
+    let root = tempdir().unwrap();
+    let file = root.path().join("legacy.h");
+    let original = b"// \xa9 Herv\xe9";
+    fs::write(&file, original).unwrap();
+    let svc = Service::start(Config::new(vec![root.path().into()], vec![]).unwrap()).unwrap();
+    let stats = svc.wait_ready(Duration::from_secs(5)).unwrap();
+    assert_eq!((stats.files, stats.coverage.lossy), (1, 0));
+    let page = svc.search(SearchRequest::new("Hervé")).unwrap();
+    let line = &page.files[0].matches[0];
+    assert_eq!(line.text, "// © Hervé");
+    assert_eq!(line.column, "// © ".len() + 1);
+    assert_eq!(fs::read(&file).unwrap(), original);
+
+    fs::write(&file, b"// \xff").unwrap();
+    until(|| svc.wait_ready(Duration::ZERO).unwrap().coverage.lossy == 1);
+    fs::write(&file, b"// \xc8\xc3\xcb\xfb").unwrap();
+    until(|| hits(&svc, "让他") == 1);
+    assert_eq!(svc.wait_ready(Duration::ZERO).unwrap().coverage.lossy, 0);
+    assert_eq!(hits(&svc, "\u{fffd}"), 0);
+}
+
+#[test]
 fn reports_physical_payloads_per_root_without_keeping_old_snapshots() {
     let game = tempdir().unwrap();
     let engine = tempdir().unwrap();

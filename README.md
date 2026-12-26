@@ -6,7 +6,7 @@ Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程
 
 ## 本机实测
 
-Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件监听。系统文件缓存已热。进程启动到握手 17.5 毫秒，到首次建库完成 4.36 秒。就绪时工作集约 1.78 GiB，包含约 1.18 GiB 的解码源码。14 个文件含无效 UTF-8 字节，使用替换字符读入。
+Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件监听。系统文件缓存已热。进程启动到握手 17.5 毫秒，到首次建库完成 4.36 秒。就绪时工作集约 1.78 GiB，包含约 1.18 GiB 的解码源码。该次测量使用旧版解码器，有 14 个文件使用了替换字符。
 
 | 常驻后逐个发起的 MCP 请求 | 总耗时 | 中位数 | P95 | 最慢 |
 | --- | ---: | ---: | ---: | ---: |
@@ -131,5 +131,5 @@ c cc cpp cxx h hh hpp hxx inl ipp tpp ixx cppm m mm inc usf ush hlsl hlsli glsl 
 
 - `--extensions cpp,h,inl,ini` **替换**默认列表。`--exclude "**/ThirdParty/**"` 增加排除规则，可重复。`--max-file-mib` 默认 32，接受 1–1024。
 - 跳过点号开头的文件和目录、树内符号链接、Windows 重解析点，以及 `Binaries`、`Intermediate`、`DerivedDataCache`、`Saved`、`node_modules`、`target`、`build`、`out`、`dist`、`__pycache__` 目录。目录名忽略 ASCII 大小写。没有额外应用 `.gitignore`。`ThirdParty` 默认收录，结果靠后。
-- 读取 UTF-8、带 BOM 的 UTF-8 或 UTF-16 LE/BE。无 BOM 的无效 UTF-8 字节按替换字符处理，含 NUL 的内容作为二进制跳过。
+- 优先读取 UTF-8，带 BOM 时按标记读取 UTF-8 或 UTF-16 LE/BE。无 BOM 且 UTF-8 校验失败时，索引器根据孤立的西文字符或连续汉字尝试 Windows-1252 或 GBK。自动识别有局限，无法判定时仍按 UTF-8 读入，用替换字符标记无效字节并计入 `lossy`。含 NUL 的内容作为二进制跳过。解码只影响内存索引，不改写源文件。
 - `--jobs 4` 可调整建库线程数，默认最多 8。`--no-watch` 关闭监听，适合只读快照。服务日志只写 stderr，stdout 留给 MCP。
