@@ -102,11 +102,23 @@ fn tracks_content_create_rename_delete_and_invalidates_old_pages() {
     q.limit = 2;
     let before = svc.search(q.clone()).unwrap();
     assert!(before.has_more);
+    let mut pinned = q.clone();
+    pinned.root = Some(before.files[0].root.clone());
+    pinned.file = Some(before.files[0].path.clone());
+    pinned.start_line = Some(1);
+    pinned.end_line = Some(3);
+    pinned.expected_generation = Some(before.generation);
+    pinned.cursor = svc.search(pinned.clone()).unwrap().next_cursor;
+    assert!(pinned.cursor.is_some());
     q.cursor = before.next_cursor;
     fs::write(&source, "bravo\nbravo\nbravo").unwrap();
     until(|| hits(&svc, "bravo") == 3);
     assert_eq!(hits(&svc, "alpha"), 0);
     assert!(matches!(svc.search(q), Err(SearchError::Cursor)));
+    assert!(matches!(
+        svc.search(pinned),
+        Err(SearchError::StaleGeneration)
+    ));
 
     let added = root.path().join("new.h");
     fs::write(&added, "newglob").unwrap();

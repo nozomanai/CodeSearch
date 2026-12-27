@@ -67,6 +67,14 @@ pub struct SearchRequest {
     pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_pattern: Option<String>,
+    /// Inclusive, one-based bounds. Supply both for a unique root + file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// Reject any snapshot other than this generation, even for broad searches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
     #[serde(default = "default_limit")]
     pub limit: usize,
     /// Complete MCP response size including framing. Defaults to 4096 bytes.
@@ -99,6 +107,9 @@ impl SearchRequest {
             root: None,
             file: None,
             file_pattern: None,
+            start_line: None,
+            end_line: None,
+            expected_generation: None,
             limit: DEFAULT_LIMIT,
             max_response_bytes: ResponseBudget::DEFAULT,
             per_file: None,
@@ -155,6 +166,18 @@ impl SearchRequest {
                 "choose only one of file or filePattern",
             ));
         }
+        match (self.start_line, self.end_line) {
+            (None, None) => {}
+            (Some(start), Some(end)) if self.root.is_some() && self.file.is_some() => {
+                validate_lines(start, end)?;
+            }
+            _ => {
+                return Err(SearchError::Invalid(
+                    "a line range requires root, file, startLine and endLine",
+                ));
+            }
+        }
+        validate_generation(self.expected_generation)?;
         for p in [&self.file, &self.file_pattern, &self.root]
             .into_iter()
             .flatten()
@@ -170,6 +193,27 @@ impl SearchRequest {
         }
         Ok(())
     }
+}
+
+fn validate_lines(start: usize, end: usize) -> Result<(), SearchError> {
+    if start == 0 || end < start {
+        return Err(SearchError::Invalid("require 1 <= startLine <= endLine"));
+    }
+    Ok(())
+}
+
+fn validate_generation(expected: Option<u64>) -> Result<(), SearchError> {
+    if expected == Some(0) {
+        return Err(SearchError::Invalid("expectedGeneration must be positive"));
+    }
+    Ok(())
+}
+
+fn check_generation(expected: Option<u64>, actual: u64) -> Result<(), SearchError> {
+    if expected.is_some_and(|g| g != actual) {
+        return Err(SearchError::StaleGeneration);
+    }
+    Ok(())
 }
 
 fn validate_path(p: &str) -> Result<(), SearchError> {
@@ -199,9 +243,9 @@ pub enum SearchError {
         "File is not in this index snapshot. Check the root and path returned by search_source."
     )]
     NotIndexed,
-    #[error("Ambiguous file name. Use the exact spelling returned by search_source.")]
+    #[error("Ambiguous file name. Search without a line range to inspect matching paths.")]
     Ambiguous,
-    #[error("Index generation changed. Search again before reading.")]
+    #[error("Index generation changed. Search again to refresh paths and line numbers.")]
     StaleGeneration,
     #[error("Request cancelled.")]
     Cancelled,
@@ -365,6 +409,7 @@ struct Scan<'a> {
     snapshot: &'a Snapshot,
     config: &'a Config,
     scope: Scope,
+    window: Option<lines::LineWindow>,
     filters: Vec<Filter>,
     matcher: Matcher,
     per_file: usize,
@@ -384,10 +429,24 @@ impl Scan<'_> {
         request: &SearchRequest,
         budget: &Budget<'_>,
     ) -> Result<Scan<'a>, SearchError> {
+        let scope = Scope::new(snapshot, config, request, budget)?;
+        // Validate the start even when the postings rule out every query term.
+        let window = match (&scope, request.start_line.zip(request.end_line)) {
+            (Scope::File(files), Some((start, end))) => match files.as_slice() {
+                [] => None,
+                &[(si, id)] => {
+                    let doc = &snapshot.segments[si].docs[id];
+                    Some(lines::LineWindow::new(&doc.text, start, end, budget)?)
+                }
+                _ => return Err(SearchError::Ambiguous),
+            },
+            _ => None,
+        };
         Ok(Scan {
             snapshot,
             config,
-            scope: Scope::new(snapshot, config, request, budget)?,
+            scope,
+            window,
             filters: request.terms().iter().map(|q| Filter::new(q)).collect(),
             matcher: Matcher::new(request),
             response_budget: request.max_response_bytes,
@@ -471,7 +530,7 @@ impl Scan<'_> {
                 } else {
                     0
                 };
-                let mut lines = self.matcher.lines(&doc.text);
+                let mut lines = self.matcher.lines(&doc.text, self.window);
                 for _ in 0..skip + within {
                     if lines.next_hit(budget)?.is_none() {
                         return Ok(None);
@@ -570,6 +629,7 @@ pub(crate) fn run(
     budget: &Budget<'_>,
 ) -> Result<Page, SearchError> {
     budget.check()?;
+    check_generation(request.expected_generation, snapshot.stats.generation)?;
     let token = request.cursor.take();
     let binding = cursors.binding(&request, snapshot.stats.generation);
     let position = cursors.parse(token.as_deref(), binding)?;
@@ -588,6 +648,37 @@ mod tests {
         source::{Document, Key},
     };
     use std::sync::Arc;
+
+    #[test]
+    fn a_line_range_rejects_folded_path_collisions_even_with_an_exact_spelling() {
+        // Model a case-sensitive filesystem on every platform.
+        let docs = ["File.h", "file.h"].map(|path| {
+            Arc::new(Document {
+                key: Key::new(0, false, path),
+                text: "hit".into(),
+            })
+        });
+        let snapshot =
+            Snapshot::build(&docs, Default::default(), false, None, &Progress::default()).unwrap();
+        let config = Config::new(vec![], vec![]).unwrap();
+        let budget = Budget {
+            cancelled: &AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let cursors = Cursors::default();
+        let mut q = SearchRequest::new("hit");
+        q.root = Some(config.roots[0].name.clone());
+        q.file = Some("File.h".into());
+        let page = run(&snapshot, &config, &cursors, q.clone(), &budget).unwrap();
+        assert_eq!(page.scope_status, Some(ScopeStatus::Ambiguous));
+        assert_eq!(page.returned_matches, 2);
+        q.start_line = Some(1);
+        q.end_line = Some(1);
+        assert!(matches!(
+            run(&snapshot, &config, &cursors, q, &budget),
+            Err(SearchError::Ambiguous)
+        ));
+    }
 
     #[test]
     fn expired_extra_budget_returns_the_completed_round_and_resumes_in_order() {

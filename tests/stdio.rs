@@ -234,6 +234,12 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     #[cfg(feature = "cpp-guards")]
     assert_eq!(original["files"][0]["matches"][0]["guardLines"], json!([1]));
     assert_eq!(content(&b.read())["returnedMatches"], 0);
+    let window = json!({"root":original["files"][0]["root"],"file":"Source.cpp",
+        "query":"original","startLine":2,"endLine":2,"contextLines":3,
+        "expectedGeneration":original["generation"]});
+    let scoped = content(&a.call(json!(20), window.clone()));
+    assert_eq!(scoped["scopeStatus"], "indexed");
+    assert_eq!(scoped["files"], original["files"]);
     // Both the bridge and the index owner parse the request. Exercise actual
     // frames larger than the preceding tier through the named pipe.
     for bytes in [8192, 16384] {
@@ -279,6 +285,10 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     );
     let info = content(&a.tool(json!(17), "index_info", json!({"root":read["root"]})));
     assert_eq!(info["generation"], updated["generation"]);
+    assert_eq!(
+        content(&a.call(json!(21), window))["error"],
+        "stale_generation"
+    );
     assert_eq!(
         content(&a.tool(json!(19), "list_indexed_files", files))["error"],
         "invalid_cursor"
@@ -438,6 +448,15 @@ fn handshake_list_query_paginate_and_close() {
     let format = &schema["properties"]["format"];
     assert_eq!(format["enum"], json!(["matches", "blocks"]));
     assert_eq!(format["default"], "matches");
+    for key in ["startLine", "endLine", "expectedGeneration"] {
+        assert_eq!(schema["properties"][key]["type"], "integer");
+        assert_eq!(schema["properties"][key]["minimum"], 1);
+    }
+    assert_eq!(
+        schema["dependentRequired"],
+        json!({"startLine":["root","file","endLine"],"endLine":["root","file","startLine"]})
+    );
+    assert_eq!(schema["not"]["required"], json!(["file", "filePattern"]));
     let batch = listed.iter().find(|t| t["name"] == "read_ranges").unwrap();
     let schema = &batch["inputSchema"];
     assert_eq!(schema["required"], json!(["root", "ranges"]));
@@ -1122,6 +1141,89 @@ fn exact_file_status_is_independent_of_matches_and_disk_state() {
 }
 
 #[test]
+fn line_range_search_clips_context_and_binds_bounds_and_generation_to_the_cursor() {
+    let mut client = Client::new();
+    let all = content(&client.call(json!(1), json!({"query":"Tick"})));
+    let mut args = json!({"root":all["files"][0]["root"],"file":"TEST.cpp",
+        "queries":["Component","Tick"],"startLine":3,"endLine":4,
+        "expectedGeneration":all["generation"],"contextLines":3,"limit":1});
+    let page = content(&client.call(json!(2), args.clone()));
+    assert_eq!(page["scopeStatus"], "indexed");
+    assert_eq!(page["returnedMatches"], 1);
+    let hit = &page["files"][0]["matches"][0];
+    assert_eq!(hit["line"], 3);
+    assert_eq!(hit["queryIds"], json!([1, 2]));
+    assert!(hit.get("before").is_none());
+    assert_eq!(hit["after"], json!(["Tick()"]));
+    args["cursor"] = page["nextCursor"].clone();
+    assert!(args["cursor"].is_string());
+    let mut start = args.clone();
+    start["startLine"] = json!(2);
+    let mut end = args.clone();
+    end["endLine"] = json!(5);
+    let mut full = args.clone();
+    full.as_object_mut().unwrap().remove("startLine");
+    full.as_object_mut().unwrap().remove("endLine");
+    let mut unpinned = args.clone();
+    unpinned
+        .as_object_mut()
+        .unwrap()
+        .remove("expectedGeneration");
+    for changed in [start, end, full, unpinned] {
+        assert_eq!(
+            content(&client.call(json!(3), changed))["error"],
+            "invalid_cursor"
+        );
+    }
+    let last = content(&client.call(json!(4), args));
+    assert_eq!(last["hasMore"], false);
+    let hit = &last["files"][0]["matches"][0];
+    assert_eq!(hit["line"], 4);
+    assert_eq!(hit["before"], json!(["TickComponent()"]));
+    assert!(hit.get("after").is_none());
+    client.close();
+}
+
+#[test]
+fn search_rejects_invalid_line_ranges_and_checks_generation_even_without_a_file() {
+    let mut client = Client::new();
+    let page = content(&client.call(json!(1), json!({"query":"Tick"})));
+    let root = &page["files"][0]["root"];
+    for args in [
+        json!({"query":"a","root":root,"file":"test.cpp","startLine":1}),
+        json!({"query":"a","root":root,"file":"test.cpp","endLine":2}),
+        json!({"query":"a","root":root,"startLine":1,"endLine":2}),
+        json!({"query":"a","file":"test.cpp","startLine":1,"endLine":2}),
+        json!({"query":"a","root":root,"file":"test.cpp","startLine":0,"endLine":2}),
+        json!({"query":"a","root":root,"file":"test.cpp","startLine":2,"endLine":1}),
+        json!({"query":"absent","root":root,"file":"test.cpp","startLine":6,"endLine":10}),
+        json!({"query":"a","root":root,"file":"test.cpp","startLine":1,"endLine":2,"filePattern":"*"}),
+        json!({"query":"a","root":root,"file":"test.cpp","startLine":1,"endLine":2,"filePattern":null}),
+        json!({"query":"a","startLine":null}),
+        json!({"query":"a","endLine":null}),
+        json!({"query":"a","expectedGeneration":null}),
+        json!({"query":"a","expectedGeneration":0}),
+        json!({"query":"a","expectedGeneration":1.5}),
+    ] {
+        let reply = client.call(json!(2), args.clone());
+        assert_eq!(reply["result"]["isError"], true, "{args}");
+        assert_eq!(content(&reply)["error"], "invalid_arguments", "{args}");
+    }
+    let mut args =
+        json!({"query":"Tick","filePattern":"*.cpp","expectedGeneration":page["generation"]});
+    assert_eq!(
+        content(&client.call(json!(3), args.clone()))["files"],
+        page["files"]
+    );
+    args["expectedGeneration"] = json!(page["generation"].as_u64().unwrap() + 1);
+    assert_eq!(
+        content(&client.call(json!(4), args))["error"],
+        "stale_generation"
+    );
+    client.close();
+}
+
+#[test]
 fn blocks_deduplicate_context_across_rounds_and_preserve_hit_positions() {
     let dir = tempdir().unwrap();
     let mut rows = [""; 20];
@@ -1201,6 +1303,17 @@ fn modern_discovery_and_version_errors() {
     assert!(reply["result"].get("cacheScope").is_none());
     assert_eq!(content(&reply)["returnedMatches"], 1);
     let generation = content(&reply)["generation"].clone();
+    request["params"]["arguments"] = json!({"query":"Tick","root":root,"file":"test.cpp",
+        "startLine":4,"endLine":99,"expectedGeneration":generation,"format":"blocks","contextLines":3});
+    client.write(&request);
+    let reply = client.read();
+    assert_eq!(reply["result"]["resultType"], "complete");
+    let page = content(&reply);
+    assert_eq!(page["returnedMatches"], 2);
+    let block = &page["files"][0]["blocks"][0];
+    assert_eq!(block["startLine"], 4);
+    assert_eq!(block["endLine"], 5);
+    assert_eq!(block["text"], "Tick()\nTick()");
     request["params"]["name"] = json!("index_info");
     request["params"]["arguments"] = json!({"root":root});
     client.write(&request);

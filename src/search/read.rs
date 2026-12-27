@@ -2,11 +2,12 @@
 pub(crate) mod ranges;
 
 use super::{
-    Budget, ResponseBudget, SearchError,
+    Budget, ResponseBudget, SearchError, check_generation,
     cursor::{self, Cursors},
     file_locations,
+    lines::skip_lines,
     page::{BOOKMARK_RESERVE, wire_bytes},
-    root_id, validate_path,
+    root_id, validate_generation, validate_lines, validate_path,
 };
 use crate::{
     Config, Coverage,
@@ -41,9 +42,7 @@ fn validate_read(
     token: Option<&str>,
 ) -> Result<(), SearchError> {
     validate_path(root)?;
-    if generation == Some(0) {
-        return Err(SearchError::Invalid("expectedGeneration must be positive"));
-    }
+    validate_generation(generation)?;
     if token.is_some_and(|c| c.len() > cursor::MAX_CURSOR) {
         return Err(SearchError::Cursor);
     }
@@ -52,10 +51,7 @@ fn validate_read(
 
 fn validate_range(file: &str, start: usize, end: usize) -> Result<(), SearchError> {
     validate_path(file)?;
-    if start == 0 || end < start {
-        return Err(SearchError::Invalid("require 1 <= startLine <= endLine"));
-    }
-    Ok(())
+    validate_lines(start, end)
 }
 
 #[derive(Serialize)]
@@ -167,22 +163,7 @@ impl Bookmark {
 
 impl Position {
     fn first(text: &str, line: usize, budget: &Budget<'_>) -> Result<Option<Self>, SearchError> {
-        let mut skip = line - 1;
-        let mut offset = 0;
-        for block in text.as_bytes().chunks(64 * 1024) {
-            if skip == 0 {
-                break;
-            }
-            budget.check()?;
-            let mut breaks = memchr::memchr_iter(b'\n', block);
-            let count = breaks.clone().count();
-            if count >= skip {
-                offset += breaks.nth(skip - 1).unwrap() + 1;
-                break;
-            }
-            skip -= count;
-            offset += block.len();
-        }
+        let offset = skip_lines(text, line - 1, budget)?;
         Ok((offset < text.len()).then_some(Self {
             line,
             offset,
@@ -241,12 +222,7 @@ pub(crate) fn run(
 ) -> Result<ReadPage, SearchError> {
     budget.check()?;
     let stats = &snapshot.stats;
-    if request
-        .expected_generation
-        .is_some_and(|g| g != stats.generation)
-    {
-        return Err(SearchError::StaleGeneration);
-    }
+    check_generation(request.expected_generation, stats.generation)?;
     let token = request.cursor.take();
     let binding = cursors.binding(&("read_source", &request), stats.generation);
     let resume = Bookmark::parse(token.as_deref(), cursors, binding)?;

@@ -6,6 +6,63 @@ const FOLD_WINDOW: usize = 64 * 1024;
 const _: () = assert!(FOLD_WINDOW > super::MAX_QUERY);
 const _: () = assert!(MAX_QUERIES <= u8::BITS as usize);
 
+/// Byte offset after skipping whole lines, capped at EOF. A final LF does
+/// not introduce an extra line. Reads and searches share this convention.
+pub(super) fn skip_lines(
+    text: &str,
+    mut count: usize,
+    budget: &Budget<'_>,
+) -> Result<usize, SearchError> {
+    if count == 0 {
+        return Ok(0);
+    }
+    // Even a file made up entirely of newlines can't have more lines than bytes.
+    if count >= text.len() {
+        return Ok(text.len());
+    }
+    let mut offset = 0;
+    for block in text.as_bytes().chunks(64 * 1024) {
+        budget.check()?;
+        let mut breaks = memchr_iter(b'\n', block);
+        let n = breaks.clone().count();
+        if n >= count {
+            return Ok(offset + breaks.nth(count - 1).unwrap() + 1);
+        }
+        count -= n;
+        offset += block.len();
+    }
+    Ok(text.len())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LineWindow {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+impl LineWindow {
+    pub fn new(
+        text: &str,
+        first: usize,
+        last: usize,
+        budget: &Budget<'_>,
+    ) -> Result<Self, SearchError> {
+        let start = skip_lines(text, first - 1, budget)?;
+        if start == text.len() {
+            return Err(SearchError::Invalid(
+                "startLine is past the end of the indexed file",
+            ));
+        }
+        let end = start + skip_lines(&text[start..], last - first + 1, budget)?;
+        Ok(Self {
+            line: first,
+            start,
+            end,
+        })
+    }
+}
+
 pub(super) struct Matcher {
     finders: Vec<Finder<'static>>,
     longest: usize,
@@ -17,6 +74,7 @@ pub(super) struct Matcher {
 pub(super) struct Lines<'a> {
     matcher: &'a Matcher,
     original: &'a str,
+    context_start: usize,
     folded: Vec<u8>,
     window_start: usize,
     window_end: usize,
@@ -28,6 +86,7 @@ pub(super) struct Lines<'a> {
 
 pub(super) struct Hit<'a> {
     pub source: &'a str,
+    pub context_start: usize,
     pub line: usize,
     pub start: usize,
     pub end: usize,
@@ -62,16 +121,24 @@ impl Matcher {
         }
     }
 
-    pub fn lines<'a>(&'a self, original: &'a str) -> Lines<'a> {
+    pub fn lines<'a>(&'a self, original: &'a str, window: Option<LineWindow>) -> Lines<'a> {
+        let window = window.unwrap_or(LineWindow {
+            line: 1,
+            start: 0,
+            end: original.len(),
+        });
         Lines {
             matcher: self,
-            original,
+            // Keep the full prefix for guardLines and absolute byte offsets.
+            // The matcher and trailing context can both stop at the new EOF.
+            original: &original[..window.end],
+            context_start: window.start,
             folded: Vec::new(),
             window_start: 0,
             window_end: 0,
             next: [0; MAX_QUERIES],
-            offset: 0,
-            line: 1,
+            offset: window.start,
+            line: window.line,
         }
     }
 }
@@ -200,6 +267,7 @@ impl<'a> Lines<'a> {
         self.line = line + 1;
         Ok(Some(Hit {
             source: self.original,
+            context_start: self.context_start,
             line,
             start,
             end,
@@ -219,6 +287,23 @@ mod tests {
     };
 
     #[test]
+    fn locating_either_range_boundary_observes_the_request_budget() {
+        let text = "one\ntwo\nthree\n";
+        for cancelled in [false, true] {
+            let budget = Budget {
+                cancelled: &AtomicBool::new(cancelled),
+                deadline: Instant::now(),
+            };
+            for first in [1, 2] {
+                assert!(matches!(
+                    (cancelled, LineWindow::new(text, first, 2, &budget)),
+                    (true, Err(SearchError::Cancelled)) | (false, Err(SearchError::Timeout))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn all_ids_survive_window_edges_long_lines_and_cached_misses() {
         let budget = Budget {
             cancelled: &AtomicBool::new(false),
@@ -231,7 +316,7 @@ mod tests {
             for overlap in 0..=6 {
                 let pad = " ".repeat(FOLD_WINDOW - overlap);
                 let source = format!("{pad}Needle{pad}{pad}尾\r\ne\ne\n尾");
-                let mut lines = matcher.lines(&source);
+                let mut lines = matcher.lines(&source, None);
                 let first = lines.next_hit(&budget).unwrap().unwrap();
                 assert_eq!(
                     (first.at, first.length, first.query_mask),
@@ -263,7 +348,7 @@ mod tests {
         for overlap in 0..=request.query.len() {
             let pad = " ".repeat(FOLD_WINDOW - overlap);
             let source = format!("{pad}nEEdle\r\nxNEEDLE Needle\n{pad}NEEDLE");
-            let mut lines = matcher.lines(&source);
+            let mut lines = matcher.lines(&source, None);
             for (number, offset) in [(1, pad.len()), (2, 8), (3, pad.len())] {
                 let hit = lines.next_hit(&budget).unwrap().unwrap();
                 assert_eq!((hit.line, hit.at - hit.start), (number, offset));

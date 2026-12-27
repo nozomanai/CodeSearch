@@ -31,10 +31,12 @@ fn definitions(roots: &[Root]) -> Value {
         root["enum"] = json!(roots.iter().map(|r| &r.name).collect::<Vec<_>>());
     }
     let mut search_root = root.clone();
-    search_root["description"] = json!(format!("{root_hint} Omit to search all roots."));
+    search_root["description"] = json!(format!(
+        "{root_hint} Required for line ranges. Omit to search all roots."
+    ));
     let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
     let guard_hint = if cfg!(feature = "cpp-guards") {
-        " On C++ hits, guardLines lists possible enclosing directives by line, including earlier branches. Check them with read_source or read_ranges using expectedGeneration. Verify target build flags, branches inside functions and wrapper macro definitions, which can remove calls or fields. Missing guardLines does not establish unconditional compilation."
+        " On C++ hits, guardLines lists possible enclosing directives by line, including earlier branches and lines before startLine. Check them with read_source or read_ranges using expectedGeneration. Verify target build flags, branches inside functions and wrapper macro definitions, which can remove calls or fields. Missing guardLines does not establish unconditional compilation."
     } else {
         ""
     };
@@ -50,6 +52,11 @@ fn definitions(roots: &[Root]) -> Value {
         "inputSchema": {
             "type":"object", "additionalProperties":false,
             "oneOf":[{"required":["query"]},{"required":["queries"]}],
+            "not":{"required":["file","filePattern"]},
+            "dependentRequired":{
+                "startLine":["root","file","endLine"],
+                "endLine":["root","file","startLine"]
+            },
             "properties":{
                 "query":{"type":"string","minLength":1,"maxLength":search::MAX_QUERY,
                     "description":"Single-line literal, up to 256 UTF-8 bytes. Example: AActor::BeginPlay"},
@@ -62,9 +69,15 @@ fn definitions(roots: &[Root]) -> Value {
                     "description":"Both boundaries must be outside [a-zA-Z0-9_]. Underscore is part of a word."},
                 "root":search_root,
                 "file":{"type":"string","maxLength":search::MAX_PATH,
-                    "description":"Exact root-relative path. Cannot combine with filePattern. Even with zero hits, scopeStatus reports indexed (one file), not_in_index (none in this snapshot) or ambiguous (multiple files searched)."},
+                    "description":"Exact root-relative path. Cannot combine with filePattern. Even with zero hits, scopeStatus reports indexed, not_in_index or ambiguous (all matching files searched). A line range makes ambiguity an error."},
                 "filePattern":{"type":"string","maxLength":search::MAX_PATH,
                     "description":"Root-relative path glob, e.g. Source/**/*.cpp or *GameFramework/*.h."},
+                "startLine":{"type":"integer","minimum":1,
+                    "description":"First line to search, inclusive. Supply both startLine and endLine with root and file. The start line must exist."},
+                "endLine":{"type":"integer","minimum":1,
+                    "description":"Last line to search, inclusive. Must be at least startLine. Clamped to EOF. Context stays within the range."},
+                "expectedGeneration":{"type":"integer","minimum":1,
+                    "description":"For any search, use a generation from this server to reject a changed snapshot with stale_generation."},
                 "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
                     "description":"Maximum matching lines per page. The page may fill earlier due to maxResponseBytes."},
                 "maxResponseBytes":max_response_bytes,
@@ -149,7 +162,7 @@ fn definitions(roots: &[Root]) -> Value {
 }
 
 pub(super) enum Request {
-    Search(SearchRequest),
+    Search(Box<SearchRequest>),
     Read(search::read::ReadRequest),
     ReadRanges(search::read::ranges::RangesRequest),
     IndexInfo(search::info::InfoRequest),
@@ -304,10 +317,26 @@ pub(super) fn dispatch(mut input: Value) -> Action {
                 |message| Action::Reply(failure(&id, modern, SearchError::Invalid(message), &[]));
             let args = input["params"]["arguments"].take();
             let parsed = match input["params"]["name"].as_str() {
-                Some(SEARCH) if args.get("query").is_some() && args.get("queries").is_some() => {
-                    return invalid("provide exactly one of query or queries");
+                Some(SEARCH) => {
+                    if !args.is_object()
+                        || ["startLine", "endLine", "expectedGeneration"]
+                            .into_iter()
+                            .any(|key| args.get(key).is_some_and(Value::is_null))
+                    {
+                        return invalid(
+                            "provide a search object and omit unset optional arguments",
+                        );
+                    }
+                    if args.get("query").is_some() && args.get("queries").is_some() {
+                        return invalid("provide exactly one of query or queries");
+                    }
+                    if (args.get("startLine").is_some() || args.get("endLine").is_some())
+                        && args.get("filePattern").is_some()
+                    {
+                        return invalid("cannot combine a line range with filePattern");
+                    }
+                    serde_json::from_value(args).map(Request::Search)
                 }
-                Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
                 Some(LIST_FILES) => {
                     if !args.is_object()

@@ -117,7 +117,7 @@ impl<W: Write> Connection<W> {
             .ok_or(SearchError::Inactive)
             .and_then(|s| match request {
                 Request::Search(query) => s
-                    .search_until(query, &job.cancelled, job.deadline)
+                    .search_until(*query, &job.cancelled, job.deadline)
                     .map(|page| serde_json::to_string(&page)),
                 Request::Read(query) => s
                     .read_until(query, &job.cancelled, job.deadline)
@@ -224,7 +224,7 @@ mod tests {
         Action::Call(Call {
             id: json!(id),
             modern: false,
-            request: Request::Search(SearchRequest::new("unknown")),
+            request: Request::Search(Box::new(SearchRequest::new("unknown"))),
         })
     }
 
@@ -302,6 +302,11 @@ mod tests {
         .unwrap();
         for (name, args) in [
             ("search_source", json!({"query":"unknown"})),
+            (
+                "search_source",
+                json!({"query":"unknown","root":service.roots()[0].name,"file":"test.cpp",
+                       "startLine":1,"endLine":2,"expectedGeneration":1}),
+            ),
             ("index_info", json!({"root":service.roots()[0].name})),
             (
                 "list_indexed_files",

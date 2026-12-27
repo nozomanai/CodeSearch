@@ -537,6 +537,50 @@ fn exact_file_scope_survives_paging_and_root_selection() {
 }
 
 #[test]
+fn line_ranges_resolve_the_file_and_check_eof_even_without_content_candidates() {
+    let (_dir, svc) = build(&[
+        ("empty.h", ""),
+        ("blank.h", "\n"),
+        ("Source/test.h", "one\r\n\r\nlast\r\n"),
+    ]);
+    let mut q = SearchRequest::new("absent");
+    q.root = Some(svc.roots()[0].name.clone());
+    q.start_line = Some(1);
+    q.end_line = Some(usize::MAX);
+    q.file = Some("missing.h".into());
+    let page = svc.search(q.clone()).unwrap();
+    assert_eq!(page.scope_status, Some(ScopeStatus::NotInIndex));
+    assert!(!page.has_more && page.files.is_empty());
+
+    q.file = Some("empty.h".into());
+    assert!(matches!(
+        svc.search(q.clone()),
+        Err(SearchError::Invalid(_))
+    ));
+    for (path, last) in [("blank.h", 1), ("source\\TEST.h", 3)] {
+        q.file = Some(path.into());
+        q.start_line = Some(last);
+        let page = svc.search(q.clone()).unwrap();
+        assert_eq!(page.scope_status, Some(ScopeStatus::Indexed));
+        assert_eq!(page.returned_matches, 0);
+        q.start_line = Some(last + 1);
+        assert!(matches!(
+            svc.search(q.clone()),
+            Err(SearchError::Invalid(_))
+        ));
+    }
+
+    q.query = "last".into();
+    q.start_line = Some(2);
+    q.context_lines = 3;
+    let page = svc.search(q).unwrap();
+    let hit = &page.files[0].matches[0];
+    assert_eq!(hit.line, 3);
+    assert_eq!(hit.before, [""]);
+    assert!(hit.after.is_empty());
+}
+
+#[test]
 fn extension_overrides_size_limits_and_boms_are_visible() {
     let dir = tempdir().unwrap();
     write(dir.path(), "a.txt", [0xff, 0xfe, b'A', 0, b'B', 0]);

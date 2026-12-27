@@ -192,9 +192,9 @@ impl Line {
         let mut before = Vec::new();
         let mut after = Vec::new();
         if context > 0 {
-            if hit.start > 0 {
+            if hit.start > hit.context_start {
                 before.extend(
-                    hit.source[..hit.start - 1]
+                    hit.source[hit.context_start..hit.start - 1]
                         .rsplit('\n')
                         .take(context)
                         .map(|s| snippet(s, 0, 0)),

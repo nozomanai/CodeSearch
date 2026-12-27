@@ -1,8 +1,8 @@
 //! Ordered reads sharing one snapshot, deadline and response budget.
 use super::{
     BOOKMARK_RESERVE, Bookmark, Budget, Config, Coverage, Cursors, Document, Fragment, Position,
-    ResponseBudget, SearchError, Snapshot, find, root_id, validate_range, validate_read,
-    wire_bytes,
+    ResponseBudget, SearchError, Snapshot, check_generation, find, root_id, validate_range,
+    validate_read, wire_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -135,12 +135,7 @@ pub(crate) fn run(
 ) -> Result<RangesPage, SearchError> {
     budget.check()?;
     let stats = &snapshot.stats;
-    if request
-        .expected_generation
-        .is_some_and(|g| g != stats.generation)
-    {
-        return Err(SearchError::StaleGeneration);
-    }
+    check_generation(request.expected_generation, stats.generation)?;
     let token = request.cursor.take();
     let binding = cursors.binding(&("read_ranges", &request), stats.generation);
     let mut bookmark = Bookmark::parse(token.as_deref(), cursors, binding)?;

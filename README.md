@@ -172,6 +172,8 @@ args = ["connect", "desktop"]
 | `wholeWord` | 默认 `false`。设为 `true` 要求匹配两侧都不是 `[a-zA-Z0-9_]`，可排除 `TickComponent` 中的 `Tick` |
 | `root` | 默认搜索全部根。限定范围时使用[根别名](#选择根别名) |
 | `file` / `filePattern` | 二选一。根目录下的精确相对路径或 glob，路径兼容两种斜杠，忽略 ASCII 大小写，`*` 可跨目录 |
+| `startLine` / `endLine` | 可选的[文件内行区间](#在文件内限定行区间)。两端须同时提供，并指定 `root` 和 `file`。从 1 起算，包含首尾 |
+| `expectedGeneration` | 可选的正整数，适用于所有搜索。与当前快照的 `generation` 不符时返回 `stale_generation` |
 | `limit` | 每页最多 1–50 条命中，默认 10 条。达到字节预算时会提前分页 |
 | `maxResponseBytes` | 每页完整响应的字节上限，含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments` |
 | `perFile` | 每个文件每轮 1–50 行，默认 2 行，指定 `file` 时默认等于 `limit` |
@@ -258,11 +260,24 @@ C++ 搜索扩展会在 `files[].matches[]` 和 `files[].blocks[].hits[]` 的每�
 
 | `scopeStatus` | 含义 | 首次搜索返回零条匹配时 |
 | --- | --- | --- |
-| `indexed` | 该路径对应一个已收录文件 | 文件中没有符合本次大小写、整词等条件的匹配行 |
+| `indexed` | 该路径对应一个已收录文件 | 搜索范围内没有符合本次大小写、整词等条件的匹配行 |
 | `not_in_index` | 当前快照中没有对应文件 | 核对根目录、相对路径和[收录规则](#收录范围)。无法据此判断磁盘文件是否存在 |
-| `ambiguous` | 多个已收录文件符合该路径，仍按原顺序搜索全部文件 | 这些文件中都没有匹配行。跨根同名时可指定 `root` 缩小范围 |
+| `ambiguous` | 多个已收录文件符合该路径，未限定行区间时按原顺序搜索全部文件 | 这些文件中都没有匹配行。跨根同名时可指定 `root` 缩小范围 |
 
 只指定 `root`、使用 `filePattern` 或不限制范围时省略此字段。即使 `filePattern` 中没有通配符，也按 glob 处理。
+
+### 在文件内限定行区间
+
+已知函数位于第 42–62 行时，可沿用上次搜索返回的 `root`、`path` 和 `generation`，只在这段源码中查找新词。
+
+~~~json
+{"root":"Game","file":"Source/MyActor.cpp","startLine":42,"endLine":62,"expectedGeneration":1,"query":"Tick","contextLines":2}
+~~~
+
+- 行区间要求 `1 ≤ startLine ≤ endLine`，不能与 `filePattern` 合用。文件为空或起点超过末行时返回 `invalid_arguments`，终点越界则搜到末行。
+- 未收录时仍返回 `scopeStatus: "not_in_index"`。同一根内忽略 ASCII 大小写后匹配多个文件时，区间搜索返回 `ambiguous` 错误。
+- 命中和上下文都限于区间内，行号沿用原文件行号。[条件编译提示](#条件编译提示)中的 `guardLines` 仍可指向起点之前的指令。
+- 同一快照下，续页时改变区间、增删 `expectedGeneration` 都会使原游标失效（`invalid_cursor`）。换词时去掉游标。收到 `stale_generation` 时重新定位函数边界。重启服务或切换索引后代次编号可能重复，也应重新定位。
 
 ### 合并上下文
 

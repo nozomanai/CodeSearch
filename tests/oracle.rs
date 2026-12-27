@@ -102,6 +102,118 @@ fn pages_preserve_the_round_robin_sequence_in_both_formats() {
     }
 }
 
+#[test]
+fn ranged_pages_match_the_filtered_full_file_and_clip_context_before_merging() {
+    let root = tempdir().unwrap();
+    // Split the first literal across a 64 KiB scan window in a single-line range.
+    let giant = format!("{}HiT 目标", "猫".repeat(21_845));
+    let rows = [
+        "#if A",
+        &giant,
+        "hit",
+        "汉 HIT 目标",
+        "",
+        "hit_x",
+        "#elif B",
+        "目标",
+        "🐈 hit",
+        "hit",
+        "hit",
+        "hit",
+        "#endif",
+        "hit",
+        "last HIT",
+    ];
+    fs::write(root.path().join("test.cpp"), rows.join("\r\n")).unwrap();
+    let svc = Service::start(
+        Config::new(vec![root.path().into()], vec![])
+            .unwrap()
+            .watch(false),
+    )
+    .unwrap();
+    svc.wait_ready(Duration::from_secs(5)).unwrap();
+    let mut q = SearchRequest::any(["hit", "目标", "hit"]);
+    q.case_sensitive = false;
+    q.whole_word = true;
+    q.root = Some(svc.roots()[0].name.clone());
+    q.file = Some("test.cpp".into());
+    q.limit = 50;
+    let full = svc.search(q.clone()).unwrap();
+    assert!(!full.has_more);
+    let hits = &full.files[0].matches;
+    assert_eq!(
+        hits.iter().map(|h| h.line).collect::<Vec<_>>(),
+        [2, 3, 4, 8, 9, 10, 11, 12, 14, 15]
+    );
+    assert_eq!(hits[0].column, 65_536);
+    assert_eq!(hits[0].query_ids, [1, 2, 3]);
+    let mut previews = rows;
+    for hit in hits {
+        previews[hit.line - 1] = &hit.text;
+    }
+
+    q.expected_generation = Some(full.generation);
+    q.limit = 3;
+    q.per_file = Some(2);
+    for (start, end) in [(2, 2), (4, 11), (5, 7), (8, usize::MAX)] {
+        q.start_line = Some(start);
+        q.end_line = Some(end);
+        let expected: Vec<_> = hits
+            .iter()
+            .filter(|h| (start..=end).contains(&h.line))
+            .map(|h| (h.line, h.column, h.query_ids.clone(), h.guard_lines.clone()))
+            .collect();
+        for context in [0, 3] {
+            q.context_lines = context;
+            let first = |line: usize| line.saturating_sub(context).max(start);
+            let last = |line: usize| (line + context).min(end).min(rows.len());
+            for format in [SearchFormat::Matches, SearchFormat::Blocks] {
+                q.format = format;
+                let mut observed = Vec::new();
+                loop {
+                    let page = svc.search(q.clone()).unwrap();
+                    assert_eq!(page.generation, full.generation);
+                    let previous = observed.len();
+                    for file in page.files {
+                        assert_eq!(file.root, full.files[0].root);
+                        assert_eq!(file.path, full.files[0].path);
+                        for h in file.matches {
+                            assert_eq!(format, SearchFormat::Matches);
+                            assert_eq!(h.text, previews[h.line - 1]);
+                            assert_eq!(h.before, rows[first(h.line) - 1..h.line - 1]);
+                            assert_eq!(h.after, rows[h.line..last(h.line)]);
+                            observed.push((h.line, h.column, h.query_ids, h.guard_lines));
+                        }
+                        for pair in file.blocks.windows(2) {
+                            assert!(pair[0].end_line + 1 < pair[1].start_line);
+                        }
+                        for block in file.blocks {
+                            assert_eq!(format, SearchFormat::Blocks);
+                            let from = first(block.hits.first().unwrap().line);
+                            let to = last(block.hits.last().unwrap().line);
+                            assert_eq!((block.start_line, block.end_line), (from, to));
+                            assert_eq!(block.text, previews[from - 1..to].join("\n"));
+                            for h in block.hits {
+                                assert_eq!(h.order, observed.len() - previous + 1);
+                                observed.push((h.line, h.column, h.query_ids, h.guard_lines));
+                            }
+                        }
+                    }
+                    assert_eq!(observed.len() - previous, page.returned_matches);
+                    assert!(observed.len() <= expected.len());
+                    assert_eq!(page.has_more, observed.len() < expected.len());
+                    q.cursor = page.next_cursor;
+                    if q.cursor.is_none() {
+                        break;
+                    }
+                    assert!(page.returned_matches > 0);
+                }
+                assert_eq!(observed, expected, "{q:?}");
+            }
+        }
+    }
+}
+
 fn reference(files: &[(String, String)], q: &SearchRequest) -> Matches {
     fn ident(b: &u8) -> bool {
         b.is_ascii_alphanumeric() || *b == b'_'
