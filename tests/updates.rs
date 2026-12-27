@@ -99,11 +99,12 @@ fn tracks_content_create_rename_delete_and_invalidates_old_pages() {
     let svc = Service::start(config).unwrap();
     assert!(svc.wait_ready(Duration::from_secs(5)).unwrap().watching);
     let mut q = SearchRequest::new("alpha");
+    q.limit = 2;
     let before = svc.search(q.clone()).unwrap();
     assert!(before.has_more);
     q.cursor = before.next_cursor;
     fs::write(&source, "bravo\nbravo\nbravo").unwrap();
-    until(|| hits(&svc, "bravo") == 2);
+    until(|| hits(&svc, "bravo") == 3);
     assert_eq!(hits(&svc, "alpha"), 0);
     assert!(matches!(svc.search(q), Err(SearchError::Cursor)));
 

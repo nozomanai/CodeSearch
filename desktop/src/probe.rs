@@ -1,6 +1,6 @@
 //! Manual tests use the same named pipe, JSON-RPC dispatcher and index as MCP clients.
 use anyhow::{Context, Result};
-use codesearch::{Page, SearchRequest, mcp::shared::LocalHost};
+use codesearch::{Page, SearchFormat, SearchRequest, mcp::shared::LocalHost};
 use serde_json::{Value, json};
 use std::{
     fmt::Write,
@@ -53,6 +53,7 @@ pub struct Form {
     pub query: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    pub blocks: bool,
     pub root: Option<String>,
     pub exact: bool,
     pub path: String,
@@ -69,6 +70,7 @@ impl Default for Form {
             query: String::new(),
             case_sensitive: defaults.case_sensitive,
             whole_word: defaults.whole_word,
+            blocks: false,
             root: None,
             exact: false,
             path: String::new(),
@@ -85,6 +87,9 @@ impl Form {
         let mut args = SearchRequest::new(&self.query);
         args.case_sensitive = self.case_sensitive;
         args.whole_word = self.whole_word;
+        if self.blocks {
+            args.format = SearchFormat::Blocks;
+        }
         args.root = self.root.clone();
         if !self.path.is_empty() {
             if self.exact {
@@ -342,11 +347,25 @@ impl Report {
         if page.returned_matches == 0 {
             body.push_str("当前索引中没有匹配行。可检查大小写、整词匹配和路径范围。");
         }
+        let mut paths = std::collections::HashSet::new();
         for file in &page.files {
+            paths.insert((&file.root, &file.path));
             if !body.is_empty() {
                 body.push_str("\r\n");
             }
             writeln!(body, "{}/{}\r", file.root, file.path)?;
+            for block in &file.blocks {
+                let mut hits = block.hits.iter().peekable();
+                for (i, text) in block.text.split('\n').enumerate() {
+                    let line = block.start_line + i;
+                    if let Some(hit) = hits.next_if(|hit| hit.line == line) {
+                        writeln!(body, "› {line:>6}:{:<3} │ {text}\r", hit.column)?;
+                    } else {
+                        writeln!(body, "  {line:>6}     │ {text}\r")?;
+                    }
+                }
+                body.push_str("\r\n");
+            }
             for hit in &file.matches {
                 for (i, text) in hit.before.iter().enumerate() {
                     writeln!(
@@ -368,7 +387,7 @@ impl Report {
             title: format!(
                 "本页 {} 处匹配  ·  {} 个文件",
                 page.returned_matches,
-                page.files.len()
+                paths.len()
             ),
             body,
             next: page.next_cursor,

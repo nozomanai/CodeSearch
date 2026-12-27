@@ -1,10 +1,78 @@
 //! Compare every retrieved line with an independent byte-by-byte search.
 //! Deliberately use the public API and a different matching algorithm.
-use codesearch::{Config, SearchRequest, Service};
+use codesearch::{Config, SearchFormat, SearchRequest, Service};
 use std::{collections::BTreeMap, fs, time::Duration};
 use tempfile::tempdir;
 
 type Matches = BTreeMap<(String, usize), (usize, String)>;
+
+#[test]
+fn pages_preserve_the_round_robin_sequence_in_both_formats() {
+    let root = tempdir().unwrap();
+    let counts = [32, 1, 7, 3, 1, 15, 3];
+    for (id, count) in counts.iter().enumerate() {
+        let text = (1..=*count)
+            .map(|i| format!("match {i} {}\n", "\\\"汉".repeat(i % 7)))
+            .collect::<String>();
+        fs::write(root.path().join(format!("{id}.cpp")), text).unwrap();
+    }
+    let svc = Service::start(
+        Config::new(vec![root.path().into()], vec![])
+            .unwrap()
+            .watch(false),
+    )
+    .unwrap();
+    svc.wait_ready(Duration::from_secs(5)).unwrap();
+    for quota in [1, 2, 5] {
+        // Independent ordering by (round, path, line), ignoring page boundaries.
+        let mut expected = Vec::new();
+        for (id, count) in counts.iter().enumerate() {
+            for line in 1..=*count {
+                expected.push((format!("{id}.cpp"), line));
+            }
+        }
+        expected.sort_by_key(|(path, line)| ((line - 1) / quota, path.clone(), *line));
+        for (limit, context) in [(1, 0), (4, 1), (9, 0), (19, 2), (50, 3)] {
+            for format in [SearchFormat::Matches, SearchFormat::Blocks] {
+                let mut q = SearchRequest::new("match");
+                q.limit = limit;
+                q.per_file = Some(quota);
+                q.context_lines = context;
+                q.format = format;
+                let mut observed = Vec::new();
+                loop {
+                    let page = svc.search(q.clone()).unwrap();
+                    assert!((1..=limit).contains(&page.returned_matches));
+                    assert_eq!(page.has_more, page.next_cursor.is_some());
+                    let mut hits = Vec::new();
+                    for file in page.files {
+                        for m in file.matches {
+                            hits.push((hits.len() + 1, file.path.clone(), m.line));
+                        }
+                        for block in file.blocks {
+                            for hit in block.hits {
+                                hits.push((hit.order, file.path.clone(), hit.line));
+                            }
+                        }
+                    }
+                    assert_eq!(hits.len(), page.returned_matches);
+                    hits.sort_unstable();
+                    for (i, (order, path, line)) in hits.into_iter().enumerate() {
+                        assert_eq!(order, i + 1);
+                        observed.push((path, line));
+                    }
+                    assert!(observed.len() <= expected.len());
+                    let Some(cursor) = page.next_cursor else {
+                        break;
+                    };
+                    assert_ne!(q.cursor.as_ref(), Some(&cursor));
+                    q.cursor = Some(cursor);
+                }
+                assert_eq!(observed, expected, "{q:?}");
+            }
+        }
+    }
+}
 
 fn reference(files: &[(String, String)], q: &SearchRequest) -> Matches {
     fn ident(b: &u8) -> bool {

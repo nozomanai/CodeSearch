@@ -103,15 +103,21 @@ impl Scene<'_, '_> {
         y += 38. + gap;
         self.option(
             Action::CaseSensitive,
-            rect(x, y, w * 0.5, 26.),
+            rect(x, y, w * 0.35, 26.),
             "区分大小写",
             self.v.probe.form.case_sensitive,
         );
         self.option(
             Action::WholeWord,
-            rect(x + w * 0.5, y, w * 0.5, 26.),
+            rect(x + w * 0.35, y, w * 0.30, 26.),
             "整词匹配",
             self.v.probe.form.whole_word,
+        );
+        self.option(
+            Action::MergeContext,
+            rect(x + w * 0.65, y, w * 0.35, 26.),
+            "合并上下文",
+            self.v.probe.form.blocks,
         );
         y += 26. + gap;
         self.c

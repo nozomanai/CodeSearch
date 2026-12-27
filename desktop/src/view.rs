@@ -74,6 +74,7 @@ pub enum Action {
     Edit(Field),
     CaseSensitive,
     WholeWord,
+    MergeContext,
     RootMenu,
     PathMenu,
     ProtocolMenu,

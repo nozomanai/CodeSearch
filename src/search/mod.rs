@@ -12,11 +12,11 @@ use cursor::{Cursor, Cursors};
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
-pub use page::{FileHits, Line, Page};
+pub use page::{Block, BlockHit, FileHits, Line, Page};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 
@@ -26,6 +26,23 @@ pub const MAX_LIMIT: usize = 50;
 pub const MAX_CONTEXT: usize = 3;
 pub const MAX_QUERY: usize = 256;
 pub const MAX_PATH: usize = 1024;
+const MAX_EXTRA_SCAN: Duration = Duration::from_millis(25);
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Hash, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchFormat {
+    #[default]
+    Matches,
+    Blocks,
+}
+
+impl SearchFormat {
+    fn is_default(&self) -> bool {
+        *self == Self::Matches
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Hash)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -47,6 +64,8 @@ pub struct SearchRequest {
     pub per_file: Option<usize>,
     #[serde(default)]
     pub context_lines: usize,
+    #[serde(default, skip_serializing_if = "SearchFormat::is_default")]
+    pub format: SearchFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
@@ -70,6 +89,7 @@ impl SearchRequest {
             limit: DEFAULT_LIMIT,
             per_file: None,
             context_lines: 0,
+            format: SearchFormat::default(),
             cursor: None,
         }
     }
@@ -208,9 +228,202 @@ impl Scope {
     }
 }
 
-/// Search in rounds: take at most per_file hits from each matching file. The
-/// cursor bookmarks the first unreturned hit plus any known overflow. Later
-/// rounds replay immutable matches, avoiding unbounded per-client result sets.
+/// At most one lookahead per file that contributed a hit on this page.
+/// Keep the matcher state only for the duration of this request.
+struct Pending<'a> {
+    segment: usize,
+    id: usize,
+    hit: lines::Hit<'a>,
+    lines: lines::Lines<'a>,
+}
+
+struct Scan<'a> {
+    snapshot: &'a Snapshot,
+    config: &'a Config,
+    scope: Scope,
+    filter: Filter,
+    matcher: Matcher,
+    per_file: usize,
+}
+
+enum RoundEnd {
+    Done,
+    Full(Cursor),
+    More(Cursor),
+}
+
+impl Scan<'_> {
+    fn new<'a>(
+        snapshot: &'a Snapshot,
+        config: &'a Config,
+        request: &SearchRequest,
+    ) -> Result<Scan<'a>, SearchError> {
+        Ok(Scan {
+            snapshot,
+            config,
+            scope: Scope::new(config, request)?,
+            filter: Filter::new(&request.query),
+            matcher: Matcher::new(request),
+            per_file: request.per_file.unwrap_or(if request.file.is_some() {
+                request.limit
+            } else {
+                DEFAULT_PER_FILE
+            }),
+        })
+    }
+
+    fn round<'a>(
+        &'a self,
+        position: Cursor,
+        active: &mut Vec<Pending<'a>>,
+        output: &mut PageBuilder,
+        budget: &Budget<'_>,
+    ) -> Result<RoundEnd, SearchError> {
+        let mut pending = Vec::new();
+        let mut take =
+            |mut file: Pending<'a>, mut within: usize| -> Result<Option<Cursor>, SearchError> {
+                let doc = &self.snapshot.segments[file.segment].docs[file.id];
+                let root = &self.config.roots[doc.key.root].name;
+                loop {
+                    budget.check()?;
+                    if !output.push(root, &doc.key.path, file.hit)? {
+                        return Ok(Some(Cursor {
+                            segment: file.segment,
+                            file: file.id,
+                            within,
+                            round: position.round,
+                            overflow: position.overflow || !pending.is_empty(),
+                        }));
+                    }
+                    let Some(hit) = file.lines.next_hit(budget)? else {
+                        break;
+                    };
+                    file.hit = hit;
+                    within += 1;
+                    if within == self.per_file {
+                        pending.push(file);
+                        break;
+                    }
+                }
+                Ok(None)
+            };
+
+        if active.is_empty() {
+            let skip = position.round * self.per_file;
+            for (si, segment) in self
+                .snapshot
+                .segments
+                .iter()
+                .enumerate()
+                .skip(position.segment)
+            {
+                budget.check()?;
+                if self.scope.root.is_some_and(|r| r != segment.root()) {
+                    continue;
+                }
+                let start = if si == position.segment {
+                    position.file
+                } else {
+                    0
+                };
+                'files: for id in segment.candidates(&self.filter, start) {
+                    budget.check()?;
+                    let doc = &segment.docs[id];
+                    if !self.scope.includes_path(&doc.key.path) {
+                        continue;
+                    }
+                    let within = if si == position.segment && id == position.file {
+                        position.within
+                    } else {
+                        0
+                    };
+                    let mut lines = self.matcher.lines(&doc.text);
+                    for _ in 0..skip + within {
+                        if lines.next_hit(budget)?.is_none() {
+                            continue 'files;
+                        }
+                    }
+                    if let Some(hit) = lines.next_hit(budget)? {
+                        let file = Pending {
+                            segment: si,
+                            id,
+                            lines,
+                            hit,
+                        };
+                        if let Some(next) = take(file, within)? {
+                            return Ok(RoundEnd::Full(next));
+                        }
+                    }
+                }
+            }
+        } else {
+            for file in active.drain(..) {
+                if let Some(next) = take(file, 0)? {
+                    return Ok(RoundEnd::Full(next));
+                }
+            }
+        }
+
+        let mut next = Cursor {
+            round: position.round + 1,
+            ..Cursor::default()
+        };
+        if position.overflow {
+            // A previous page saw overflow before our starting file. Its
+            // iterators are gone, so reconstruct the next round from the index.
+            active.clear();
+        } else if let Some(first) = pending.first() {
+            next.segment = first.segment;
+            next.file = first.id;
+            *active = pending;
+        } else {
+            return Ok(RoundEnd::Done);
+        }
+        Ok(RoundEnd::More(next))
+    }
+
+    fn fill(
+        &self,
+        mut position: Cursor,
+        output: &mut PageBuilder,
+        budget: &Budget<'_>,
+        extra: Duration,
+    ) -> Result<Option<Cursor>, SearchError> {
+        let mut active = Vec::new();
+        let mut fallback = None;
+        let mut scan_budget = Budget {
+            cancelled: budget.cancelled,
+            deadline: budget.deadline,
+        };
+        loop {
+            match self.round(position, &mut active, output, &scan_budget) {
+                Ok(RoundEnd::Done) => return Ok(None),
+                Ok(RoundEnd::Full(cursor)) => return Ok(Some(cursor)),
+                Ok(RoundEnd::More(cursor)) => {
+                    if output.full() {
+                        return Ok(Some(cursor));
+                    }
+                    // Optional rounds share one time allowance. On a slow replay
+                    // restore both the first complete round and its exact cursor.
+                    if fallback.is_none() {
+                        let now = Instant::now();
+                        let remaining = budget.deadline.saturating_duration_since(now);
+                        scan_budget.deadline = now + (remaining / 2).min(extra);
+                        fallback = Some((output.clone(), cursor));
+                    }
+                    position = cursor;
+                }
+                Err(SearchError::Timeout) => {
+                    let (first, cursor) = fallback.ok_or(SearchError::Timeout)?;
+                    *output = first;
+                    return Ok(Some(cursor));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 pub(crate) fn run(
     snapshot: &Snapshot,
     config: &Config,
@@ -219,77 +432,57 @@ pub(crate) fn run(
     budget: &Budget<'_>,
 ) -> Result<Page, SearchError> {
     budget.check()?;
-    let scope = Scope::new(config, &request)?;
     let token = request.cursor.take();
     let binding = cursors.binding(&request, snapshot.stats.generation);
     let position = cursors.parse(token.as_deref(), binding)?;
-    let mut overflow = position.overflow;
-    let per_file = request.per_file.unwrap_or(if request.file.is_some() {
-        request.limit
-    } else {
-        DEFAULT_PER_FILE
-    });
-    let filter = Filter::new(&request.query);
-    let matcher = Matcher::new(&request);
-    let mut output = PageBuilder::new(&snapshot.stats, request.limit);
-    let skip = position.round * per_file;
-
-    for (si, segment) in snapshot.segments.iter().enumerate().skip(position.segment) {
-        budget.check()?;
-        if scope.root.is_some_and(|r| r != segment.root()) {
-            continue;
-        }
-        let start = if si == position.segment {
-            position.file
-        } else {
-            0
-        };
-        for id in segment.candidates(&filter, start) {
-            let doc = &segment.docs[id];
-            budget.check()?;
-            if !scope.includes_path(&doc.key.path) {
-                continue;
-            }
-            let mut lines = matcher.lines(&doc.text);
-            let mut seen = 0;
-            let within = if si == position.segment && id == position.file {
-                position.within
-            } else {
-                0
-            };
-            while let Some(hit) = lines.next_hit(budget)? {
-                if seen < skip + within {
-                    seen += 1;
-                    continue;
-                }
-                if seen == skip + per_file {
-                    overflow = true;
-                    break;
-                }
-                let root = &config.roots[doc.key.root].name;
-                if !output.push(root, &doc.key.path, hit, request.context_lines)? {
-                    let next = Cursor {
-                        segment: si,
-                        file: id,
-                        within: seen - skip,
-                        round: position.round,
-                        overflow,
-                    };
-                    return Ok(output.finish(Some(cursors.encode(next, binding))));
-                }
-                seen += 1;
-            }
-        }
-    }
+    let scan = Scan::new(snapshot, config, &request)?;
+    let mut output = PageBuilder::new(&snapshot.stats, &request);
+    let next = scan.fill(position, &mut output, budget, MAX_EXTRA_SCAN)?;
     budget.check()?;
-    let next = overflow.then(|| {
-        cursors.encode(
-            Cursor {
-                round: position.round + 1,
-                ..Cursor::default()
-            },
-            binding,
-        )
-    });
-    Ok(output.finish(next))
+    Ok(output.finish(next.map(|cursor| cursors.encode(cursor, binding))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        service::Progress,
+        source::{Document, Key},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn expired_extra_budget_returns_the_completed_round_and_resumes_in_order() {
+        let docs = ["a.h", "b.h"].map(|path| {
+            Arc::new(Document {
+                key: Key::new(0, false, path),
+                text: "hit\nhit\nhit\n".into(),
+            })
+        });
+        let snapshot =
+            Snapshot::build(&docs, Default::default(), false, None, &Progress::default()).unwrap();
+        let config = Config::new(vec![], vec![]).unwrap();
+        let q = SearchRequest::new("hit");
+        let scan = Scan::new(&snapshot, &config, &q).unwrap();
+        let budget = Budget {
+            cancelled: &AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let mut first = PageBuilder::new(&snapshot.stats, &q);
+        let next = scan
+            .fill(Cursor::default(), &mut first, &budget, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.finish(None).returned_matches, 4);
+        let mut last = PageBuilder::new(&snapshot.stats, &q);
+        assert!(
+            scan.fill(next, &mut last, &budget, MAX_EXTRA_SCAN)
+                .unwrap()
+                .is_none()
+        );
+        let page = last.finish(None);
+        assert_eq!(page.returned_matches, 2);
+        assert_eq!(page.files[0].matches[0].line, 3);
+        assert_eq!(page.files[1].matches[0].line, 3);
+    }
 }

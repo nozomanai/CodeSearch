@@ -1,6 +1,6 @@
 //! Presentation and size accounting. The stdio tool returns this JSON as MCP
 //! text, so every quote and backslash is escaped twice.
-use super::{SearchError, lines::Hit};
+use super::{SearchError, SearchFormat, SearchRequest, lines::Hit};
 use crate::{index::IndexStats, source::Coverage};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,7 @@ pub(crate) const TEXT_BUDGET: usize = 3500;
 pub(super) const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub generation: u64,
@@ -25,14 +25,34 @@ pub struct Page {
     pub files: Vec<FileHits>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileHits {
     pub root: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Block {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+    pub hits: Vec<BlockHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockHit {
+    pub line: usize,
+    pub column: usize,
+    /// One-based position before grouping this page by file.
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Line {
     pub line: usize,
     pub column: usize,
@@ -43,10 +63,13 @@ pub struct Line {
     pub after: Vec<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct PageBuilder {
     page: Page,
     used: usize,
     limit: usize,
+    context: usize,
+    format: SearchFormat,
 }
 
 pub(super) fn wire_bytes(item: &impl Serialize) -> usize {
@@ -109,11 +132,47 @@ impl Line {
     }
 }
 
+impl Block {
+    fn with_hit(previous: Option<&Block>, line: &Line, order: usize) -> Self {
+        let start = line.line - line.before.len();
+        let start_line = previous.map_or(start, |b| b.start_line.min(start));
+        let end_line = line.line + line.after.len();
+        let mut rows = vec![""; end_line - start_line + 1];
+        for (i, text) in line.before.iter().enumerate() {
+            rows[start - start_line + i] = text;
+        }
+        // Preserve earlier centered snippets. A new hit must likewise replace
+        // any clipped preview that was included as context for an earlier hit.
+        if let Some(block) = previous {
+            for (i, text) in block.text.split('\n').enumerate() {
+                rows[block.start_line - start_line + i] = text;
+            }
+        }
+        rows[line.line - start_line] = &line.text;
+        for (i, text) in line.after.iter().enumerate() {
+            rows[line.line - start_line + 1 + i] = text;
+        }
+        let mut hits = previous.map_or_else(Vec::new, |b| b.hits.clone());
+        hits.push(BlockHit {
+            line: line.line,
+            column: line.column,
+            order,
+        });
+        Self {
+            start_line,
+            end_line,
+            text: rows.join("\n"),
+            hits,
+        }
+    }
+}
+
 impl PageBuilder {
-    pub fn new(stats: &IndexStats, limit: usize) -> Self {
+    pub fn new(stats: &IndexStats, request: &SearchRequest) -> Self {
         let page = Page {
             generation: stats.generation,
-            updating: false,
+            // Reserve the optional flag in case a new generation is published.
+            updating: true,
             returned_matches: 0,
             has_more: false,
             next_cursor: None,
@@ -123,58 +182,91 @@ impl PageBuilder {
         Self {
             used: wire_bytes(&page) + BOOKMARK_RESERVE,
             page,
-            limit,
+            limit: request.limit,
+            context: request.context_lines,
+            format: request.format,
         }
+    }
+
+    pub fn full(&self) -> bool {
+        self.page.returned_matches == self.limit
     }
 
     /// Returning false leaves the whole hit for the next page. If even one
     /// hit is too large, first drop optional context, never split UTF-8.
-    pub fn push(
-        &mut self,
-        root: &str,
-        path: &str,
-        hit: Hit<'_>,
-        context: usize,
-    ) -> Result<bool, SearchError> {
-        if self.page.returned_matches == self.limit {
+    pub fn push(&mut self, root: &str, path: &str, hit: Hit<'_>) -> Result<bool, SearchError> {
+        if self.full() {
             return Ok(false);
         }
-        let new_group = self
-            .page
-            .files
-            .last()
-            .is_none_or(|f| f.path != path || f.root != root);
-        let group = new_group.then(|| FileHits {
-            root: root.to_owned(),
-            path: path.to_owned(),
-            matches: Vec::new(),
-        });
-        let base = self.used + group.as_ref().map_or(0, wire_bytes);
-        let mut line = Line::from_hit(&hit, context);
-        let mut size = base + wire_bytes(&line);
-        if size > TEXT_BUDGET {
+        if !self.try_push(root, path, Line::from_hit(&hit, self.context)) {
             if self.page.returned_matches > 0 {
                 return Ok(false);
             }
-            line.before.clear();
-            line.after.clear();
-            size = base + wire_bytes(&line);
-            if size > TEXT_BUDGET {
+            if self.context == 0 || !self.try_push(root, path, Line::from_hit(&hit, 0)) {
                 return Err(SearchError::TooLarge);
             }
         }
-        if let Some(group) = group {
-            self.page.files.push(group);
-        }
-        self.page
-            .files
-            .last_mut()
-            .expect("group added")
-            .matches
-            .push(line);
-        self.used = size;
         self.page.returned_matches += 1;
         Ok(true)
+    }
+
+    fn try_push(&mut self, root: &str, path: &str, line: Line) -> bool {
+        let order = self.page.returned_matches + 1;
+        let files = &mut self.page.files;
+        let same = |f: &FileHits| f.path == path && f.root == root;
+        // Default groups preserve traversal order. Blocks carry explicit
+        // order, so they can merge across intervening groups from other files.
+        let existing = match self.format {
+            SearchFormat::Matches => files.last_mut().filter(|f| same(f)),
+            SearchFormat::Blocks => files.iter_mut().find(|f| same(f)),
+        };
+        let Some(file) = existing else {
+            let mut file = FileHits {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                matches: Vec::new(),
+                blocks: Vec::new(),
+            };
+            match self.format {
+                SearchFormat::Matches => file.matches.push(line),
+                SearchFormat::Blocks => file.blocks.push(Block::with_hit(None, &line, order)),
+            }
+            let size = self.used + wire_bytes(&file);
+            if size > TEXT_BUDGET {
+                return false;
+            }
+            files.push(file);
+            self.used = size;
+            return true;
+        };
+
+        match self.format {
+            SearchFormat::Matches => {
+                let size = self.used + wire_bytes(&line);
+                if size > TEXT_BUDGET {
+                    return false;
+                }
+                file.matches.push(line);
+                self.used = size;
+            }
+            SearchFormat::Blocks => {
+                // Hits in one document are monotonic. Only the last block can
+                // touch this window. Stage its replacement until it fits.
+                let start = line.line - line.before.len();
+                let previous = file.blocks.last().filter(|b| b.end_line + 1 >= start);
+                let block = Block::with_hit(previous, &line, order);
+                let size = self.used - previous.map_or(0, wire_bytes) + wire_bytes(&block);
+                if size > TEXT_BUDGET {
+                    return false;
+                }
+                if previous.is_some() {
+                    file.blocks.pop();
+                }
+                file.blocks.push(block);
+                self.used = size;
+            }
+        }
+        true
     }
 
     pub fn finish(mut self, next: Option<String>) -> Page {

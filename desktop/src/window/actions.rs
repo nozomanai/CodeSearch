@@ -60,10 +60,15 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
                 });
             }
         }
-        Action::CaseSensitive | Action::WholeWord => edit(|v| {
+        Action::CaseSensitive | Action::WholeWord | Action::MergeContext => edit(|v| {
             v.probe.changed();
             let f = &mut v.probe.form;
-            if action == Action::CaseSensitive { f.case_sensitive ^= true; } else { f.whole_word ^= true; }
+            match action {
+                Action::CaseSensitive => f.case_sensitive ^= true,
+                Action::WholeWord => f.whole_word ^= true,
+                Action::MergeContext => f.blocks ^= true,
+                _ => unreachable!(),
+            }
         }),
         Action::ProtocolMenu => {
             if access(|app| app.view.probe.busy() || app.view.controller.busy()) == Some(true) {

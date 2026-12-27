@@ -130,6 +130,19 @@ fn search_fields_enter_paging_and_json_views() -> Result<()> {
         let targets = draw(1050, 690, 1.)?;
         assert!(edits::text(control(&targets, Action::Edit(Field::Output))).contains(key));
     }
+    click(control(&targets, Action::MergeContext));
+    let targets = draw(760, 540, 1.)?;
+    assert!(edits::text(control(&targets, Action::Edit(Field::Cursor))).is_empty());
+    // SAFETY: The limit control belongs to this test window.
+    unsafe {
+        SetWindowTextW(control(&targets, Action::Edit(Field::Limit)), w!("10"))?;
+    }
+    click(control(&targets, Action::Test(Call::Search)));
+    wait();
+    let targets = draw(760, 540, 1.)?;
+    let merged = edits::text(control(&targets, Action::Edit(Field::Output)));
+    assert!(merged.contains("1:6") && merged.contains("2:12"));
+    assert_eq!(merged.matches("Tick").count(), 2);
     click(control(&targets, Action::ResetTest));
     let targets = draw(760, 540, 1.)?;
     assert!(edits::text(control(&targets, Action::Edit(Field::Query))).is_empty());

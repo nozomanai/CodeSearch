@@ -43,9 +43,11 @@ fn definitions(roots: &[Root]) -> Value {
                 "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
                     "description":"Maximum matching lines per page. A 4 KiB response budget also applies."},
                 "perFile":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,
-                    "description":"Hits per file in each round. Defaults to 2, or limit for a single file."},
+                    "description":"Hits per file per round. A page can span rounds. Defaults to 2, or limit for a single file."},
                 "contextLines":{"type":"integer","minimum":0,"maximum":search::MAX_CONTEXT,"default":0,
                     "description":"Neighbor lines on each side. Long lines may be clipped."},
+                "format":{"type":"string","enum":["matches","blocks"],"default":"matches",
+                    "description":"blocks merges adjacent or overlapping snippets per file on this page. Each block has startLine, endLine, LF-separated text and hits with line, column and 1-based page order."},
                 "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR,"description":"Opaque continuation for the same query and index generation."}
             }
         }

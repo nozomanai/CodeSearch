@@ -1,4 +1,4 @@
-use codesearch::{Config, SearchError, SearchRequest, Service};
+use codesearch::{Config, SearchError, SearchFormat, SearchRequest, Service};
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 use tempfile::{TempDir, tempdir};
 
@@ -158,6 +158,82 @@ fn extension_overrides_size_limits_and_boms_are_visible() {
 }
 
 #[test]
+fn one_page_can_finish_several_rounds_without_raising_per_file() {
+    let (_dir, svc) = build(&[
+        ("a.cpp", "rpc"),
+        ("b.h", "rpc"),
+        ("c.h", "rpc\nrpc"),
+        ("d.h", "rpc\nrpc\nrpc\nrpc\nrpc\nrpc\nrpc\nrpc"),
+    ]);
+    let mut q = SearchRequest::new("rpc");
+    q.limit = 50;
+    q.file_pattern = Some("*".into());
+    let page = svc.search(q).unwrap();
+    assert_eq!(page.returned_matches, 12);
+    assert!(!page.has_more && page.next_cursor.is_none());
+    assert_eq!(
+        page.files
+            .iter()
+            .map(|f| f.matches.len())
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 8]
+    );
+}
+
+#[test]
+fn merged_windows_keep_empty_lines_crlf_and_centered_hits_across_rounds() {
+    let long = format!("{}hit", "猫".repeat(180));
+    let body = format!("hit\r\n\r\n{long}\r\nhit\r\n4\r\n5\r\nhit\r\n7\r\n8\r\n9\r\nhit");
+    let (_dir, svc) = build(&[("test.cpp", &body)]);
+    let mut q = SearchRequest::new("hit");
+    q.format = SearchFormat::Blocks;
+    q.per_file = Some(1);
+    q.context_lines = 1;
+    let page = svc.search(q).unwrap();
+    assert_eq!(page.returned_matches, 5);
+    assert!(!page.has_more);
+    let file = &page.files[0];
+    assert!(file.matches.is_empty());
+    assert_eq!(file.blocks.len(), 2);
+    let first = &file.blocks[0];
+    // The fourth window [6,8] is adjacent to [1,5].
+    assert_eq!((first.start_line, first.end_line), (1, 8));
+    let lines: Vec<_> = first.text.split('\n').collect();
+    assert_eq!(lines.len(), 8);
+    assert_eq!(&lines[..2], &["hit", ""]);
+    assert!(lines[2].starts_with('…') && lines[2].ends_with("hit"));
+    assert_eq!(&lines[3..], &["hit", "4", "5", "hit", "7"]);
+    assert_eq!(first.hits[1].column, 541);
+    let second = &file.blocks[1];
+    assert_eq!((second.start_line, second.end_line), (10, 11));
+    assert_eq!(second.text, "9\nhit");
+    assert_eq!(second.hits[0].order, 5);
+}
+
+#[test]
+fn blocks_are_distinct_for_same_relative_path_in_two_roots() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    write(&a, "same.h", "a1 hit\na2 hit");
+    write(&b, "same.h", "b1 hit\nb2 hit");
+    let svc = start(Config::new(vec![a, b], vec![]).unwrap());
+    let mut q = SearchRequest::new("hit");
+    q.per_file = Some(1);
+    q.format = SearchFormat::Blocks;
+    let page = svc.search(q).unwrap();
+    assert_eq!(page.files.len(), 2);
+    for (i, file) in page.files.iter().enumerate() {
+        let root = &file.root;
+        assert_eq!(file.blocks.len(), 1);
+        let block = &file.blocks[0];
+        assert_eq!(block.text, format!("{root}1 hit\n{root}2 hit"));
+        assert_eq!(block.hits[0].order, i + 1);
+        assert_eq!(block.hits[1].order, i + 3);
+    }
+}
+
+#[test]
 fn result_pages_are_lossless_under_limits_context_and_escaping() {
     let dir = tempdir().unwrap();
     let mut expected = BTreeSet::new();
@@ -184,7 +260,7 @@ fn result_pages_are_lossless_under_limits_context_and_escaping() {
             let encoded = serde_json::to_vec(&serde_json::to_string(&page).unwrap()).unwrap();
             assert!(encoded.len() <= 3500);
             for file in &page.files {
-                assert!(file.matches.len() <= per_file);
+                assert!(file.blocks.is_empty());
                 for line in &file.matches {
                     assert!(line.text.contains("LongMatch"));
                     assert!(observed.insert((file.path.clone(), line.line)));

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use codesearch::{Config, SearchRequest, Service, mcp};
+use codesearch::{Config, SearchFormat, SearchRequest, Service, mcp};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Parser)]
@@ -86,10 +86,14 @@ struct Query {
     file_pattern: Option<String>,
     #[arg(short = 'n', long)]
     limit: Option<usize>,
+    /// Hits per file per round. A page may contain several rounds.
     #[arg(long)]
     per_file: Option<usize>,
     #[arg(short = 'C', long, default_value_t = 0)]
     context_lines: usize,
+    /// Merge adjacent and overlapping snippets with --format blocks.
+    #[arg(long, value_enum, default_value_t = SearchFormat::Matches)]
+    format: SearchFormat,
 }
 
 impl From<Query> for SearchRequest {
@@ -103,6 +107,7 @@ impl From<Query> for SearchRequest {
         request.limit = q.limit.unwrap_or(request.limit);
         request.per_file = q.per_file;
         request.context_lines = q.context_lines;
+        request.format = q.format;
         request
     }
 }

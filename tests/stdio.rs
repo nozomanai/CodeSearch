@@ -224,6 +224,14 @@ fn one_shot_commands_emit_only_json_and_leave_source_tree_untouched() {
         "TickComponent()"
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let merged = run(&[
+        "search", "tick", "-i", "-w", "-C", "1", "--format", "blocks",
+    ]);
+    assert_eq!(merged["returnedMatches"], 2);
+    assert_eq!(
+        merged["files"][0]["blocks"][0]["text"],
+        "Tick()\nTickComponent()\ntICK()"
+    );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
@@ -243,23 +251,77 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(listed.len(), 2);
+    let format = &listed
+        .iter()
+        .find(|t| t["name"] == "search_source")
+        .unwrap()["inputSchema"]["properties"]["format"];
+    assert_eq!(format["enum"], json!(["matches", "blocks"]));
+    assert_eq!(format["default"], "matches");
     for name in ["search_source", "read_source"] {
         let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
-    let mut args = json!({"query":"Tick","wholeWord":true});
+    let mut args = json!({"query":"Tick","wholeWord":true,"limit":2});
     let first = content(&client.call(json!("first"), args.clone()));
     assert_eq!(first["files"][0]["matches"][0]["line"], 2);
     assert_eq!(first["returnedMatches"], 2);
     assert_eq!(first["hasMore"], true);
     args["cursor"] = first["nextCursor"].clone();
+    let mut changed = args.clone();
+    changed["format"] = json!("blocks");
+    assert_eq!(
+        content(&client.call(json!(3), changed))["error"],
+        "invalid_cursor"
+    );
     let second = content(&client.call(json!("second"), args));
     assert_eq!(second["files"][0]["matches"][0]["line"], 5);
     assert_eq!(second["hasMore"], false);
     let empty = client.call(json!(4), json!({"query":"no_such_needle"}));
     assert_eq!(empty["result"]["isError"], false);
     assert_eq!(content(&empty)["returnedMatches"], 0);
+    client.close();
+}
+
+#[test]
+fn blocks_deduplicate_context_across_rounds_and_preserve_hit_positions() {
+    let dir = tempdir().unwrap();
+    let mut rows = [""; 20];
+    for n in [3, 4, 5, 6, 16, 18] {
+        rows[n - 1] = "中 hit";
+    }
+    fs::write(dir.path().join("test.cpp"), rows.join("\r\n") + "\r\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let mut client = Client::spawn(cmd, Some(dir));
+    let mut args = json!({"query":"hit","contextLines":2,"limit":10});
+    let normal = content(&client.call(json!(1), args.clone()));
+    assert_eq!(normal["returnedMatches"], 6);
+    let file = &normal["files"][0];
+    assert!(file.get("blocks").is_none());
+    assert_eq!(file["matches"].as_array().unwrap().len(), 6);
+    args["format"] = json!("blocks");
+    let page = content(&client.call(json!(2), args));
+    assert_eq!(page["returnedMatches"], 6);
+    assert_eq!(page["hasMore"], false);
+    assert!(page["files"][0].get("matches").is_none());
+    let blocks = page["files"][0]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    for (b, start, end) in [(&blocks[0], 1, 8), (&blocks[1], 14, 20)] {
+        assert_eq!(b["startLine"], start);
+        assert_eq!(b["endLine"], end);
+        assert_eq!(b["text"], rows[start - 1..end].join("\n"));
+    }
+    let hits: Vec<_> = blocks
+        .iter()
+        .flat_map(|b| b["hits"].as_array().unwrap())
+        .collect();
+    assert_eq!(hits.len(), 6);
+    for (i, hit) in hits.iter().enumerate() {
+        assert_eq!(hit["line"], file["matches"][i]["line"]);
+        assert_eq!(hit["column"], 5);
+        assert_eq!(hit["order"], i + 1);
+    }
     client.close();
 }
 
@@ -329,6 +391,7 @@ fn errors_and_oversized_frames_do_not_break_next_call() {
         json!({"query":"a","useRegex":true}),
         json!({"query":"a","limit":-1}),
         json!({"query":"test","cursor":"fake"}),
+        json!({"query":"test","format":"unknown"}),
     ] {
         assert_eq!(client.call(json!(42), args)["result"]["isError"], true);
     }
@@ -359,6 +422,37 @@ fn long_lines_and_context_fit_the_wire_limit_without_losing_matches() {
         args["cursor"] = page["nextCursor"].clone();
     }
     assert_eq!(collected.len(), 120);
+    let mut request = json!({"jsonrpc":"2.0","id":"a".repeat(190),"method":"tools/call",
+        "params":{"name":"search_source","arguments":{"query":"Quoted","limit":50,
+                "perFile":1,"contextLines":3,"format":"blocks"},
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}});
+    let mut next_line = 1;
+    loop {
+        client.write(&request);
+        let page = content(&client.read());
+        let count = page["returnedMatches"].as_u64().unwrap();
+        assert!(count > 0);
+        let mut order = 0;
+        for block in page["files"][0]["blocks"].as_array().unwrap() {
+            let rows: Vec<_> = block["text"].as_str().unwrap().split('\n').collect();
+            let start = block["startLine"].as_u64().unwrap();
+            assert_eq!(block["endLine"], start + rows.len() as u64 - 1);
+            for hit in block["hits"].as_array().unwrap() {
+                order += 1;
+                assert_eq!(hit["order"], order);
+                assert_eq!(hit["line"], next_line);
+                assert!(rows[(next_line - start) as usize].contains("Quoted"));
+                next_line += 1;
+            }
+        }
+        assert_eq!(count, order);
+        if page["hasMore"] == false {
+            break;
+        }
+        request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
+    }
+    assert_eq!(next_line, 121);
     client.close();
 }
 

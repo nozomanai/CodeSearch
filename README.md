@@ -24,6 +24,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 打开 `bin\CodeSearchPanel.exe`，在「索引管理」中添加或拖入源码目录。进入「搜索测试」（`Ctrl+4`），输入关键词后按 Enter。测试通过面板的本机 MCP 管道发起，复用当前索引，每次调用临时占用一个连接。无需另起服务或配置 AI 客户端。
 
 - 例如搜索 `Tick`，勾选「整词匹配」，在「通配路径」填 `Source/**/*.cpp`，上下文填 `1`。点击「通配路径」可切换为「指定文件」，填写相对根目录的文件路径。留空表示不限制路径。
+- 勾选「合并上下文」可将同一页、同一文件内相邻或重叠的片段合为连续代码块。命令行对应 `search Tick -C 2 --format blocks`。
 - 「结果」按文件展示代码，`›` 标记命中行，位置为行号和 UTF-8 字节列号。右下角箭头可翻页，游标自动填写，也可手动粘贴。修改搜索条件会清空旧游标。索引更新后若游标失效，清空游标从头查。
 - 「请求 JSON」和「响应 JSON」展示本次调用的完整 JSON-RPC 消息。点击「复制」可复制当前视图。参数错误、未就绪和超时会单独提示。
 - 右上角「MCP 协议测试」可以单独调用 `initialize`、`server/discover`、`ping`、`tools/list`、`resources/list`、`resources/templates/list` 和 `prompts/list`。没有索引时也能测试这些请求。可用 `tools/list` 核对搜索参数和根目录名称。
@@ -109,9 +110,10 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 | `limit` | 每页最多 1–50 行，默认 10 行。完整工具响应另有限额 4 KiB |
 | `perFile` | 每个文件每轮 1–50 行，默认 2 行，指定 `file` 时默认等于 `limit` |
 | `contextLines` | 前后各带 0–3 行，默认 0。长行围绕命中裁剪，预算不足时可省略邻行 |
+| `format` | 默认 `"matches"`，按命中返回邻行。设为 `"blocks"` 合并同页同文件内相邻或重叠的片段 |
 | `cursor` | 翻页时填入上次的 `nextCursor`，其余参数保持一致 |
 
-命中按项目、项目插件、引擎、第三方的优先级排列，同一层按根目录配置顺序和相对路径排序。文件分组，每个匹配行只返回第一个合格位置。所有文件各取一轮后，再继续下一轮。找到足够的结果即停止，不为给出总数遍历所有文件。
+命中按项目、项目插件、引擎、第三方的优先级排列，同一层按根目录配置顺序和相对路径排序。每个匹配行只返回第一个合格位置。每轮从各文件取至多 `perFile` 条，一页可容纳多轮。比如两个文件 A、B 各有 3 条命中，`perFile=2` 时先取 A1、A2、B1、B2，再取 A3、B3。条数、字节或时间预算都可能使本页提前结束。默认格式按顺序分组，同一文件可能在 `files` 中出现多次。
 
 工具返回一个文本块，内容为 JSON。以下为只收录一个 UTF-8 文件时的示例。
 
@@ -133,6 +135,33 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 - `updating: true` 表示已知存在待发布的改动或查询时快照已更换。保存后有短暂延迟，刚写入、通知还未送达时也可能查到旧版。`generation` 标识本次读取的快照。
 - `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
 - `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
+
+### 合并上下文
+
+相近命中较多时，可传入 `{"query":"Tick","contextLines":1,"format":"blocks"}`。以下示例中，两处命中共享第 3 行上下文。
+
+~~~json
+{
+  "generation": 1,
+  "returnedMatches": 2,
+  "hasMore": false,
+  "files": [{
+    "root": "Game",
+    "path": "Source/Test.cpp",
+    "blocks": [{
+      "startLine": 1,
+      "endLine": 5,
+      "text": "void Run() {\n  Tick();\n  Update();\n  Tick();\n}",
+      "hits": [
+        {"line": 2, "column": 3, "order": 1},
+        {"line": 4, "column": 3, "order": 2}
+      ]
+    }]
+  }]
+}
+~~~
+
+每个文件只出现一次，以 `blocks` 代替 `matches`。`startLine` 和 `endLine` 包含首尾行，`text` 用 LF 分隔各行，末行为空时保留该空行。按页内从 1 开始的 `order` 排序可恢复跨文件命中顺序。`returnedMatches` 统计匹配行数。跨页可能重复边缘上下文，命中只计一次。翻页时保持 `format` 不变。长行仍可能裁剪，完整内容可用 `read_source` 读取。
 
 ## 按行读取源码
 
