@@ -82,10 +82,16 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 ### 从源码构建或检查
 
-构建需 Rust 1.91+、Cargo 和当前平台的链接工具。已构建的 exe 可直接运行。更新 `bin` 前请先关闭占用这个文件的服务。
+**在 Windows 上双击项目根目录的 [build.cmd](build.cmd) 即可构建。** 需要 Rust 1.91+、Cargo 和对应的链接工具。脚本会编译 Release 版并更新 `bin\CodeSearchPanel.exe` 和 `bin\codesearch.exe`。看到 `Build complete` 后即可打开面板。窗口会等待按键，方便查看结果或错误。
+
+如果旧程序正在运行，脚本会尝试将占用中的文件另存为带时间戳的 `.bak`，保留正在运行的进程。请在方便时退出托盘中的面板或停止旧服务，再重新启动以加载新版本。
 
 ~~~powershell
-# 构建并复制桌面面板和命令行程序到 bin。依赖已缓存时可加 -Offline。
+# 命令行调用时可用 -NoPause 跳过按键等待。依赖已缓存时可加 -Offline。
+.\build.cmd -NoPause
+.\build.cmd -Offline -NoPause
+
+# 也可以直接运行底层 PowerShell 脚本
 .\scripts\build.ps1
 
 # 只打印当前目录的建库统计
