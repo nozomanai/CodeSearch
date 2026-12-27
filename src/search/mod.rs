@@ -1,5 +1,6 @@
 //! Bounded, literal source search. No knowledge of stdio or the filesystem.
 pub(crate) mod cursor;
+pub(crate) mod info;
 mod lines;
 mod page;
 pub(crate) mod read;

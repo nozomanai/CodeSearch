@@ -10,6 +10,7 @@ use crate::{
     search::{
         self, Budget, Page,
         cursor::Cursors,
+        info::{self, IndexInfo, InfoRequest},
         read::{
             self, ReadPage, ReadRequest,
             ranges::{self, RangesPage, RangesRequest},
@@ -238,6 +239,23 @@ impl Service {
         })?;
         page.updating = updating;
         Ok(page)
+    }
+
+    pub(crate) fn index_info_until(
+        &self,
+        request: InfoRequest,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<IndexInfo<'_>, SearchError> {
+        let budget = Budget {
+            cancelled,
+            deadline,
+        };
+        budget.check()?;
+        // status() observes a single publication without waiting for a build.
+        let info = info::run(&self.config, request, self.status())?;
+        budget.check()?;
+        Ok(info)
     }
 
     fn with_snapshot<T>(

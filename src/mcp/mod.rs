@@ -98,7 +98,7 @@ impl<W: Write> Connection<W> {
             request,
         } = job.call;
         let budget = match &request {
-            Request::Search(_) => ResponseBudget::DEFAULT,
+            Request::Search(_) | Request::IndexInfo(_) => ResponseBudget::DEFAULT,
             Request::Read(query) => query.max_response_bytes,
             Request::ReadRanges(query) => query.max_response_bytes,
         };
@@ -114,6 +114,9 @@ impl<W: Write> Connection<W> {
                 Request::ReadRanges(query) => s
                     .read_ranges_until(query, &job.cancelled, job.deadline)
                     .map(|page| serde_json::to_string(&page)),
+                Request::IndexInfo(query) => s
+                    .index_info_until(query, &job.cancelled, job.deadline)
+                    .map(|info| serde_json::to_string(&info)),
             });
         let response = match result {
             Ok(text) => tool_result(&id, modern, text?, false),
@@ -245,6 +248,7 @@ mod tests {
         .unwrap();
         for (name, args) in [
             ("search_source", json!({"query":"unknown"})),
+            ("index_info", json!({"root":service.roots()[0].name})),
             (
                 "read_source",
                 json!({"root":service.roots()[0].name, "file":"test.cpp", "startLine":1, "endLine":2}),

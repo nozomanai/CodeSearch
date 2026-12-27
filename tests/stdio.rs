@@ -177,6 +177,8 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(updated["generation"], 2);
+    let info = content(&a.tool(json!(17), "index_info", json!({"root":read["root"]})));
+    assert_eq!(info["generation"], updated["generation"]);
     assert_eq!(
         content(&a.tool(json!(16), "read_ranges", ranges))["error"],
         "stale_generation"
@@ -284,7 +286,7 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("ttlMs").is_none());
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.len(), 4);
     let search = listed
         .iter()
         .find(|t| t["name"] == "search_source")
@@ -321,12 +323,19 @@ fn handshake_list_query_paginate_and_close() {
         ranges["items"]["required"],
         json!(["file", "startLine", "endLine"])
     );
-    for name in ["search_source", "read_source", "read_ranges"] {
+    let info = listed.iter().find(|t| t["name"] == "index_info").unwrap();
+    let schema = &info["inputSchema"];
+    assert_eq!(schema["required"], json!(["root"]));
+    assert_eq!(
+        schema["properties"]["root"],
+        batch["inputSchema"]["properties"]["root"]
+    );
+    for name in ["search_source", "read_source", "read_ranges", "index_info"] {
         let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         let properties = &tool["inputSchema"]["properties"];
-        if name == "search_source" {
+        if matches!(name, "search_source" | "index_info") {
             assert!(properties.get("maxResponseBytes").is_none());
         } else {
             let bytes = &properties["maxResponseBytes"];
@@ -354,6 +363,133 @@ fn handshake_list_query_paginate_and_close() {
     let empty = client.call(json!(4), json!({"query":"no_such_needle"}));
     assert_eq!(empty["result"]["isError"], false);
     assert_eq!(content(&empty)["returnedMatches"], 0);
+    client.close();
+}
+
+#[test]
+fn index_info_reports_effective_rules_and_global_snapshot_coverage() {
+    let dir = tempdir().unwrap();
+    let game = dir.path().join("Game");
+    let engine = dir.path().join("Engine");
+    fs::create_dir_all(game.join("Private")).unwrap();
+    fs::create_dir(&engine).unwrap();
+    fs::write(game.join("Game.ini"), "Marker").unwrap();
+    fs::write(game.join("Game.cpp"), "Marker").unwrap();
+    fs::write(game.join("Private/Secret.ini"), "Marker").unwrap();
+    fs::write(engine.join("Binary.h"), b"\0").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"])
+        .arg(&game)
+        .arg("--engine-root")
+        .arg(&engine)
+        .args([
+            "--extensions",
+            ".INI,h,ini",
+            "--max-file-mib",
+            "7",
+            "--exclude",
+            r"Private\**",
+            "--exclude",
+            "**/Temp/**",
+        ]);
+    let mut client = Client::spawn(cmd, None);
+    let page = content(&client.call(json!(1), json!({"query":"Marker"})));
+    assert_eq!(page["returnedMatches"], 1);
+    assert_eq!(page["files"][0]["path"], "Game.ini");
+    fs::remove_file(engine.join("Binary.h")).unwrap();
+    let reply = client.tool(json!(2), "index_info", json!({"root":"game"}));
+    assert_eq!(reply["result"]["isError"], false);
+    let info = content(&reply);
+    assert_eq!(info["root"], "Game");
+    assert_eq!(info["status"], "ready");
+    assert_eq!(info["generation"], page["generation"]);
+    assert_eq!(info["updating"], false);
+    assert_eq!(info["serverVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["extensions"], json!(["h", "ini"]));
+    assert_eq!(info["maxFileMiB"], 7);
+    assert!(
+        info["excludedDirs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Intermediate"))
+    );
+    assert_eq!(info["excludePatterns"], json!(["Private/**", "**/Temp/**"]));
+    assert_eq!(info["rulesTruncated"], false);
+    assert_eq!(info["coverageScope"], "global");
+    assert_eq!(info["coverage"], page["coverage"]);
+    assert_eq!(info["coverage"]["binary"], 1);
+    assert!(
+        !info
+            .to_string()
+            .contains(dir.path().file_name().unwrap().to_str().unwrap())
+    );
+    client.close();
+}
+
+#[test]
+fn index_info_rejects_invalid_arguments_and_hides_non_relative_patterns() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    for pattern in [
+        r"C:\private\**",
+        "/private/**",
+        r"\\host\private\**",
+        "../private",
+        "{public,/private}/**",
+        "Local/**",
+    ] {
+        cmd.args(["--exclude", pattern]);
+    }
+    let mut client = Client::spawn(cmd, None);
+    for args in [
+        json!({}),
+        json!([root]),
+        json!({"root":null}),
+        json!({"root":42}),
+        json!({"root":"  "}),
+        json!({"root":"unknown"}),
+        json!({"root":dir.path()}),
+        json!({"root":root,"cursor":"unexpected"}),
+    ] {
+        let reply = client.tool(json!(1), "index_info", args);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(content(&reply)["error"], "invalid_arguments");
+    }
+    let info = content(&client.tool(json!(2), "index_info", json!({"root":root})));
+    assert_eq!(info["excludePatterns"], json!(["Local/**"]));
+    assert_eq!(info["rulesTruncated"], true);
+    assert!(!info.to_string().contains("private"));
+    client.close();
+}
+
+#[test]
+fn index_info_keeps_whole_rules_within_the_modern_frame_budget() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let patterns: Vec<_> = (0..60)
+        .map(|i| format!("目录{i}/{}/*", "中文\"\t".repeat(8)))
+        .collect();
+    for pattern in &patterns {
+        cmd.arg("--exclude").arg(pattern);
+    }
+    let mut client = Client::spawn(cmd, None);
+    client.write(
+        json!({"jsonrpc":"2.0", "id":"x".repeat(190), "method":"tools/call",
+        "params":{"name":"index_info", "arguments":{"root":root},
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}}),
+    );
+    let reply = client.read();
+    assert_eq!(reply["result"]["resultType"], "complete");
+    let info = content(&reply);
+    assert_eq!(info["rulesTruncated"], true);
+    let count = info["excludePatterns"].as_array().unwrap().len();
+    assert!((1..patterns.len()).contains(&count));
+    assert_eq!(info["excludePatterns"], json!(patterns[..count]));
     client.close();
 }
 
@@ -519,6 +655,31 @@ fn modern_discovery_and_version_errors() {
     assert!(reply["result"].get("ttlMs").is_none());
     assert!(reply["result"].get("cacheScope").is_none());
     assert_eq!(content(&reply)["returnedMatches"], 1);
+    let generation = content(&reply)["generation"].clone();
+    request["params"]["name"] = json!("index_info");
+    request["params"]["arguments"] = json!({"root":root});
+    client.write(&request);
+    let reply = client.read();
+    let info = content(&reply);
+    assert_eq!(info["generation"], generation);
+    assert_eq!(
+        info["serverVersion"],
+        reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"]
+    );
+    assert!(info.get("buildCommit").is_some());
+    if option_env!("CODESEARCH_BUILD_COMMIT").is_none() {
+        assert!(info["buildCommit"].is_null());
+    }
+    let extensions = info["extensions"].as_array().unwrap();
+    assert!(extensions.contains(&json!("cpp")));
+    assert!(!extensions.contains(&json!("ini")));
+    assert_eq!(info["maxFileMiB"], 32);
+    assert_eq!(info["excludePatterns"], json!([]));
+    assert_eq!(info["rulesTruncated"], false);
+    assert_eq!(
+        info["coverage"],
+        json!({"unreadable":0,"binary":0,"lossy":0,"tooLarge":0})
+    );
     request["id"] = json!("a".repeat(190));
     request["params"]["name"] = json!("read_source");
     request["params"]["arguments"] = json!({"root":root,"file":"角色.h","startLine":1,"endLine":1});

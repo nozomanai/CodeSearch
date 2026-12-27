@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 const SEARCH: &str = "search_source";
 const READ: &str = "read_source";
 const READ_RANGES: &str = "read_ranges";
+const INDEX_INFO: &str = "index_info";
 const MODERN: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -104,7 +105,16 @@ fn definitions(roots: &[Root]) -> Value {
             }
         }
     });
-    let mut tools = vec![search, read, ranges];
+    let info = json!({
+        "name": INDEX_INFO,
+        "description": "Inspect a root's index status, generation, server version, build commit and effective file rules without scanning disk. Generation and global coverage are null until ready. If rulesTruncated, the rule lists are incomplete. Use search_source with file to check a specific path.",
+        "annotations": annotations,
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["root"],
+            "properties":{"root":{"type":"string","enum":names}}
+        }
+    });
+    let mut tools = vec![search, read, ranges, info];
     if roots.is_empty() {
         // An idle desktop owner still accepts handshakes. Empty enums are invalid.
         for tool in &mut tools {
@@ -118,6 +128,7 @@ pub(super) enum Request {
     Search(SearchRequest),
     Read(search::read::ReadRequest),
     ReadRanges(search::read::ranges::RangesRequest),
+    IndexInfo(search::info::InfoRequest),
 }
 
 pub(super) struct Call {
@@ -233,6 +244,16 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
                 }
                 Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
+                Some(INDEX_INFO) => {
+                    if !args.is_object() {
+                        return Action::Reply(failure(
+                            &id,
+                            modern,
+                            SearchError::Invalid("provide an object with a root name"),
+                        ));
+                    }
+                    serde_json::from_value(args).map(Request::IndexInfo)
+                }
                 Some(READ_RANGES) => {
                     // Serde accepts positional structs and null for Option<T>.
                     // The schema requires named fields and omission of unset options.

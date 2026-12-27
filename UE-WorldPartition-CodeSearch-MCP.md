@@ -6,7 +6,7 @@
 
 本轮以“同一张大世界地图中，玩家从 A 门传送至远处尚未加载的 B 门”为任务。用 MCP 追踪了源注册、运行时数据层、Cell 选择、异步加载、双端可见、传送、移动纠偏和取消回收。**最重要的业务结论是必须让服务器和拥有者客户端并行准备，并分别验证落点。** 只等客户端的 `IsStreamingCompleted()` 会同时遇到两种相反故障。源关闭时它可以立即成功。开启可见性事务后，如果服务器迟迟不加载目标关卡，它又可能一直无法成功。
 
-**建议新增 `read_ranges`、`list_indexed_files`、`index_info` 三个 MCP 工具。** 第 2.7 节列出了调用示例、返回字段、错误处理和验收条件。现有工具的扩展参数与命令行选项也单独列出，便于拆分开发任务。
+**本轮建议新增的三个 MCP 工具中，`read_ranges` 和 `index_info` 已实现，`list_indexed_files` 仍为提议。** 第 2.7 节列出了调用示例、返回字段、错误处理和验收条件。现有工具的扩展参数与命令行选项也单独列出，便于拆分开发任务。
 
 | 建议优先级 | 维护者可直接复现的现象 | 最小改动与验收目标 |
 | --- | --- | --- |
@@ -125,11 +125,11 @@
 | `filePattern="**WorldPartitionSubsystem.cpp"` | 零行，无范围状态 |
 | `filePattern="**WorldPartitionSubSystemBad.cpp"` | 零行，无范围状态，和上一条的返回文本完全一致 |
 
-把词换成 `UpdateStreamingState`，正确 glob 得 23 行，错误 glob 得 0 行。另一个容易忽略的细节是 `*.cpp` 会跨目录。用 `IsStreamingCompleted` 整词检索，该目录下 `*.cpp` 与 `**.cpp` 均命中 18 行，包括子目录 [DataLayerManager.cpp L563](../../../PROGRAM/SOFT/UE/UnrealEngine-Angelscript/Engine/Source/Runtime/Engine/Private/WorldPartition/DataLayer/DataLayerManager.cpp#L563)。这符合 [现有 glob 配置](src/config.rs#L169)。建议在工具短描述里写清楚，无需更改历史语义。
+把词换成 `UpdateStreamingState`，正确 glob 得 23 行，错误 glob 得 0 行。另一个容易忽略的细节是 `*.cpp` 会跨目录。用 `IsStreamingCompleted` 整词检索，该目录下 `*.cpp` 与 `**.cpp` 均命中 18 行，包括子目录 [DataLayerManager.cpp L563](../../../PROGRAM/SOFT/UE/UnrealEngine-Angelscript/Engine/Source/Runtime/Engine/Private/WorldPartition/DataLayer/DataLayerManager.cpp#L563)。这符合 [现有 glob 配置](src/config.rs#L195)。建议在工具短描述里写清楚，无需更改历史语义。
 
 用 `file="Engine/Config/BaseEngine.ini"` 查 `EnableServerStreaming` 得到 `not_in_index`。Git 确认路径受跟踪。当前 [默认扩展名](src/config.rs#L10) 不含 `ini`，`coverage` 没有告警也不能据此断定游戏使用 C++ 初始值。配置可能来自其他层级，本次没有推断具体项目的最终值。
 
-**建议**保留 [精确路径状态](src/search/mod.rs#L287)，为 glob 提供按需的 `scopeHasFiles`，或者提供 `list_indexed_files` 以便定位头文件、配置和同名实现。要基于快照路径独立判断，不能用关键词筛出的候选数替代范围大小。若检查超出预算则明确表示未知。另可用 `index_info` 暴露代次、根别名、构建版本、有效扩展名、排除规则和大小限制。UE 配置可提供显式追加扩展名的选项，当前 `--extensions` 会替换整个列表。返回范围信息只描述索引，避免额外访问磁盘。
+**建议**保留 [精确路径状态](src/search/mod.rs#L289)，为 glob 提供按需的 `scopeHasFiles`，或者提供 `list_indexed_files` 以便定位头文件、配置和同名实现。要基于快照路径独立判断，不能用关键词筛出的候选数替代范围大小。若检查超出预算则明确表示未知。已实现的 [`index_info`](README.md#查看索引信息) 可查看代次、根别名、构建版本、有效扩展名、排除规则和大小限制，复测结果见第 2.7 节。UE 配置可提供显式追加扩展名的选项，当前 `--extensions` 会替换整个列表。返回范围信息只描述索引，避免额外访问磁盘。
 
 ### 2.5 多词长行预览
 
@@ -182,7 +182,7 @@
 
 ### 2.7 建议新增的 MCP 工具与参数
 
-**以下是待实现的接口草案。** 本轮实测版本仅提供 `search_source` 和 `read_source`。下列工具名、参数名和返回结构供开发评审，示例代次沿用本次快照。真实调用应以当前服务返回的 `generation` 为准。
+**以下保留本轮的接口草案。** 本轮实测版本仅提供 `search_source` 和 `read_source`。后续已实现 [`read_ranges`](README.md#批量读取多个区间) 和 [`index_info`](README.md#查看索引信息)，`list_indexed_files` 仍为提议。示例代次沿用本次快照。真实调用应以当前服务返回的 `generation` 为准。
 
 | 建议新增工具 | 何时调用 | 第一版验收条件 |
 | --- | --- | --- |
@@ -256,7 +256,7 @@
 
 首次只查路径，不扫描源码正文。路径模式可省略，`limit` 建议与搜索一致。超出页预算时返回 `nextCursor`。若模式改为第 2.4 节的错误拼写，应得到 `paths=[]` 且 `hasMore=false`。超时不得伪装成空列表。只需要知道范围内有没有文件时，第一版也可先用本工具配合 `limit=1`，再根据使用频率决定是否内联到搜索接口。
 
-#### 新工具 3 · `index_info` 查看索引范围
+#### 新工具 3 · `index_info` 查看索引范围（已实现）
 
 ~~~json
 {
@@ -265,16 +265,24 @@
 }
 ~~~
 
-建议返回以下字段。读取当前配置和已发布快照即可，无需触发重建或重新遍历磁盘。
+`root` 必填，取自 `tools/list`。工具读取当前配置和服务状态，无需等待建库、触发重建或重新遍历磁盘。
 
 | 返回字段 | 含义与验收 |
 | --- | --- |
-| `root`、`status`、`generation`、`updating` | 说明所选根是否就绪，当前可读代次与搜索结果一致。尚未就绪时不伪造代次 |
+| `root`、`status`、`generation`、`updating` | 返回根别名和建库状态。就绪时返回可读代次及待更新标记。没有可读快照时，`generation` 和 `coverage` 均为 `null` |
 | `serverVersion`、`buildCommit` | 分开报告程序版本与编译提交，构建时未注入提交号则返回 `null` |
 | `extensions`、`excludedDirs`、`excludePatterns`、`maxFileMiB` | 返回实际生效值，均以索引配置为准。能解释为什么配置文件可能不在索引中 |
-| `coverage`、`coverageScope` | 明确跳过与有损解码统计的范围。只有全索引统计时标识为 `global`，避免误读成单根统计 |
+| `coverage`、`coverageScope` | `global` 表示跳过与有损解码统计合计了所有根，即使本次只指定一个根 |
+| `rulesTruncated` | 只公开相对规则。过滤了非相对规则或完整响应会超过 4 KiB 时标记为 `true`，列表可能不完整 |
 
-只暴露配置给客户端的根别名和相对规则。规则过长时支持分页或明确标记不完整。若扩展名列表已经包含 `ini`，仍需用路径工具核对具体文件，不能据此断定该文件已收录。
+**实现后复测。** 用 Release 版 stdio 对完整的 `UnrealEngine-Angelscript` 根启动两次独立服务，均关闭监听。两次都能在 `scanning`、`reading`、`building` 阶段查询规则，直到 `ready` 才出现有效代次。用第 2.4 节的精确路径 `Engine/Config/BaseEngine.ini` 搜索 `EnableServerStreaming`，得到以下结果。
+
+| 启动配置 | 建库文件数 | `index_info.extensions` | `search_source.scopeStatus` | 命中行数 |
+| --- | ---: | --- | --- | ---: |
+| 默认扩展名 | 178,091 | 24 项，不含 `ini` | `not_in_index` | 0 |
+| `--extensions ini` | 719 | 仅 `ini` | `indexed` | 0 |
+
+两次都是零命中。第一次文件未被收录，第二次文件已收录但没有匹配行。要确认具体路径，请用 `search_source` 的 `file` 核对 `scopeStatus`。两个进程各自的搜索和索引信息均报告 `generation=1`，程序版本为 `0.1.0`，本次构建未注入提交号，`buildCommit=null`。
 
 #### 现有接口扩展与配置项
 

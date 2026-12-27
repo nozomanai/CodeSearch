@@ -244,6 +244,25 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 - 路径未收录时，该段返回 `{"rangeId":2,"error":"not_in_index","rangeComplete":true}`，后续段继续读取。路径有歧义时返回 `ambiguous`，起点超过文件末尾或文件为空时返回 `out_of_range`。终点越界会截到文件末尾。
 - 参数格式错误、指定代次过期或续页时更改区间会使整批失败，分别返回 `invalid_arguments`、`stale_generation` 或 `invalid_cursor`。
 
+## 查看索引信息
+
+搜不到某个文件时，先用 `index_info` 查看当前服务的收录规则。`root` 必填，使用 `tools/list` 列出的根别名。调用只读取内存中的配置和状态，不触发扫描或重建。
+
+~~~json
+{"name":"index_info","arguments":{"root":"UnrealEngine-Angelscript"}}
+~~~
+
+| 返回字段 | 如何解读 |
+| --- | --- |
+| `root`、`status` | 返回配置中的根别名。初次建库依次为 `scanning`、`reading`、`building`，发布快照后为 `ready`，索引服务失败时为 `failed` |
+| `generation`、`updating` | 代次与同一快照的搜索结果一致。`updating: true` 表示仍有变更待处理，可继续查询已发布的快照 |
+| `serverVersion`、`buildCommit` | CodeSearch 程序版本和构建提交号。编译时可用环境变量 `CODESEARCH_BUILD_COMMIT` 注入 7–64 位十六进制提交号。未设置或格式无效时返回 `null` |
+| `extensions`、`excludedDirs`、`excludePatterns`、`maxFileMiB` | 实际生效的扩展名（去点、去重、按字典序排列）、内置跳过目录、以 `/` 分隔的相对排除规则和单文件大小上限 |
+| `rulesTruncated` | 响应限制为 4 KiB。超出预算或含绝对路径等无法公开的规则时，只返回可展示的完整条目并标记 `true`。此时不能据列表缺项判断收录范围 |
+| `coverage`、`coverageScope` | `global` 表示所有根合计的 `unreadable`、`tooLarge`、`binary` 和 `lossy`，包括零值。没有可读快照时，`generation` 和 `coverage` 均为 `null` |
+
+例如，默认配置的 `extensions` 不含 `ini`，所以 `Engine/Config/BaseEngine.ini` 不会被收录。若已启用 `ini`，可在 `search_source` 中指定相同的 `root` 和精确的 `file`，通过 [`scopeStatus`](#精确路径的收录状态) 核实具体文件。未知根或额外参数返回 `invalid_arguments`，桌面面板没有活动索引时返回 `unavailable`。
+
 ## 收录范围
 
 `--project-root` 和 `--engine-root` 都可重复指定，根目录不可重叠。均未传入时取进程工作目录。默认递归搜索以下扩展名。

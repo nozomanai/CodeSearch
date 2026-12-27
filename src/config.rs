@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     env, fmt, fs,
     path::{Path, PathBuf},
 };
@@ -9,7 +9,7 @@ use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 
 const EXTENSIONS: &str =
     "c cc cpp cxx h hh hpp hxx inl ipp tpp ixx cppm m mm inc usf ush hlsl hlsli glsl cs as rs";
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     "Binaries",
     "Intermediate",
     "DerivedDataCache",
@@ -32,8 +32,9 @@ pub struct Root {
 #[derive(Clone)]
 pub struct Config {
     pub(crate) roots: Vec<Root>,
-    extensions: HashSet<String>,
+    pub(crate) extensions: BTreeSet<String>,
     excludes: GlobSet,
+    relative_excludes: Vec<String>,
     pub(crate) max_file_bytes: u64,
     pub(crate) jobs: usize,
     pub(crate) watch: bool,
@@ -75,6 +76,7 @@ impl Config {
             roots,
             extensions: EXTENSIONS.split_whitespace().map(str::to_owned).collect(),
             excludes: GlobSet::empty(),
+            relative_excludes: Vec::new(),
             max_file_bytes: 32 << 20,
             jobs: std::thread::available_parallelism()
                 .map_or(2, usize::from)
@@ -104,11 +106,25 @@ impl Config {
 
     pub fn exclude(mut self, patterns: &[String]) -> Result<Self> {
         let mut builder = GlobSetBuilder::new();
+        self.relative_excludes.clear();
         for pattern in patterns {
-            builder.add(glob(pattern)?);
+            let glob = glob(pattern)?;
+            // GlobSet does not retain the normalized spelling for index_info.
+            if relative_pattern(glob.glob()) {
+                self.relative_excludes.push(glob.glob().to_owned());
+            }
+            builder.add(glob);
         }
         self.excludes = builder.build()?;
         Ok(self)
+    }
+
+    /// Safe to display to clients, and whether any patterns were withheld.
+    pub(crate) fn exclude_patterns(&self) -> (&[String], bool) {
+        (
+            &self.relative_excludes,
+            self.relative_excludes.len() != self.excludes.len(),
+        )
     }
 
     pub fn watch(mut self, enabled: bool) -> Self {
@@ -163,6 +179,16 @@ impl fmt::Display for Root {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}={}", self.name, self.path.display())
     }
+}
+
+// Check normalized Windows and Unix paths on every platform, including
+// absolute paths or parent references inside glob alternatives.
+fn relative_pattern(pattern: &str) -> bool {
+    !pattern.contains(':')
+        && !pattern
+            .split(['{', ','])
+            .any(|p| p.trim_start().starts_with('/'))
+        && !pattern.split(['/', '{', '}', ',']).any(|p| p == "..")
 }
 
 /// Project-relative paths use forward slashes. Like the reference glob, * spans /.
