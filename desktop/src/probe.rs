@@ -1,6 +1,6 @@
 //! Manual tests use the same named pipe, JSON-RPC dispatcher and index as MCP clients.
 use anyhow::{Context, Result};
-use codesearch::{Page, SearchFormat, SearchRequest, mcp::shared::LocalHost};
+use codesearch::{Page, ScopeStatus, SearchFormat, SearchRequest, mcp::shared::LocalHost};
 use serde_json::{Value, json};
 use std::{
     fmt::Write,
@@ -344,8 +344,25 @@ impl Report {
                 c.unreadable, c.too_large, c.binary, c.lossy
             )?;
         }
-        if page.returned_matches == 0 {
-            body.push_str("当前索引中没有匹配行。可检查大小写、整词匹配和路径范围。");
+        match page.scope_status {
+            Some(ScopeStatus::NotInIndex) => {
+                body.push_str("当前索引未收录该路径。请检查根目录、相对路径和收录规则。");
+            }
+            Some(ScopeStatus::Ambiguous) => {
+                body.push_str(
+                    "该路径对应多个已收录文件，搜索范围包含这些文件。可指定根目录缩小范围。",
+                );
+                if page.returned_matches == 0 {
+                    body.push_str("\r\n这些文件中没有匹配行。");
+                }
+            }
+            Some(ScopeStatus::Indexed) if page.returned_matches == 0 => {
+                body.push_str("该文件已收录，但没有匹配行。可检查大小写和整词匹配设置。");
+            }
+            None if page.returned_matches == 0 => {
+                body.push_str("当前索引中没有匹配行。可检查大小写、整词匹配和路径范围。");
+            }
+            _ => {}
         }
         let mut paths = std::collections::HashSet::new();
         for file in &page.files {
@@ -495,7 +512,10 @@ mod tests {
         assert!(p.text().contains("other.h"));
         p.input(Field::Query, "missing".into());
         call(&mut p, &host, Call::Search);
-        assert!(!p.report.as_ref().unwrap().failed && p.text().contains("没有匹配"));
+        assert!(!p.report.as_ref().unwrap().failed && p.text().contains("已收录，但没有匹配行"));
+        p.input(Field::Path, "typo.h".into());
+        call(&mut p, &host, Call::Search);
+        assert!(!p.report.as_ref().unwrap().failed && p.text().contains("未收录该路径"));
         for (field, value, code) in [
             (Field::Cursor, "stale", "invalid_cursor"),
             (Field::Context, "4", "invalid_arguments"),

@@ -1,4 +1,4 @@
-use codesearch::{Config, SearchError, SearchFormat, SearchRequest, Service};
+use codesearch::{Config, ScopeStatus, SearchError, SearchFormat, SearchRequest, Service};
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 use tempfile::{TempDir, tempdir};
 
@@ -130,6 +130,49 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
     assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 0);
     q.root = Some("unknown".into());
     assert!(svc.search(q).is_err());
+}
+
+#[test]
+fn exact_file_scope_survives_paging_and_root_selection() {
+    let dir = tempdir().unwrap();
+    let game = dir.path().join("Game");
+    let engine = dir.path().join("Engine");
+    write(&game, "Source/Actor.cpp", "hit\nhit");
+    write(&engine, "Source/Actor.cpp", "hit\nhit");
+    write(&engine, "Source/Only.h", "hit");
+    let svc = start(Config::new(vec![game], vec![engine]).unwrap());
+    let mut q = SearchRequest::new("hit");
+    q.file = Some("source\\ACTOR.cpp".into());
+    q.limit = 1;
+    q.format = SearchFormat::Blocks;
+    for (root, line) in [("Game", 1), ("Engine", 1), ("Game", 2), ("Engine", 2)] {
+        let page = svc.search(q.clone()).unwrap();
+        assert_eq!(page.scope_status, Some(ScopeStatus::Ambiguous));
+        assert_eq!(page.files[0].root, root);
+        assert_eq!(page.files[0].blocks[0].hits[0].line, line);
+        q.cursor = page.next_cursor;
+    }
+    assert!(q.cursor.is_none());
+    q.query = "missing".into();
+    assert_eq!(
+        svc.search(q.clone()).unwrap().scope_status,
+        Some(ScopeStatus::Ambiguous)
+    );
+    q.root = Some("game".into());
+    assert_eq!(
+        svc.search(q.clone()).unwrap().scope_status,
+        Some(ScopeStatus::Indexed)
+    );
+    q.file = Some("Source/Only.h".into());
+    assert_eq!(
+        svc.search(q.clone()).unwrap().scope_status,
+        Some(ScopeStatus::NotInIndex)
+    );
+    q.root = None;
+    assert_eq!(
+        svc.search(q).unwrap().scope_status,
+        Some(ScopeStatus::Indexed)
+    );
 }
 
 #[test]

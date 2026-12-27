@@ -37,7 +37,7 @@ fn definitions(roots: &[Root]) -> Value {
                     "description":"Both boundaries must be outside [a-zA-Z0-9_]."},
                 "root":{"type":"string","enum":names,"description":"Optional root name. Omit to search all."},
                 "file":{"type":"string","maxLength":search::MAX_PATH,
-                    "description":"Exact root-relative path. Cannot combine with filePattern."},
+                    "description":"Exact root-relative path. Cannot combine with filePattern. Even with zero hits, scopeStatus reports indexed (one file), not_in_index (none in this snapshot) or ambiguous (multiple files searched)."},
                 "filePattern":{"type":"string","maxLength":search::MAX_PATH,
                     "description":"Root-relative path glob, e.g. Source/**/*.cpp or *GameFramework/*.h."},
                 "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,

@@ -136,6 +136,18 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 - `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
 - `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
 
+### 精确路径的收录状态
+
+指定 `file` 时，`search_source` 每页都会返回 `scopeStatus`。命令行的 `search --file` 和桌面面板的「指定文件」使用相同规则。状态只取决于当前快照和所选根目录，和关键词是否命中无关。
+
+| `scopeStatus` | 含义 | 首次搜索返回零条匹配时 |
+| --- | --- | --- |
+| `indexed` | 该路径对应一个已收录文件 | 文件中没有符合本次大小写、整词等条件的匹配行 |
+| `not_in_index` | 当前快照中没有对应文件 | 核对根目录、相对路径和[收录规则](#收录范围)。无法据此判断磁盘文件是否存在 |
+| `ambiguous` | 多个已收录文件符合该路径，仍按原顺序搜索全部文件 | 这些文件中都没有匹配行。跨根同名时可指定 `root` 缩小范围 |
+
+只指定 `root`、使用 `filePattern` 或不限制范围时省略此字段。即使 `filePattern` 中没有通配符，也按 glob 处理。
+
 ### 合并上下文
 
 相近命中较多时，可传入 `{"query":"Tick","contextLines":1,"format":"blocks"}`。以下示例中，两处命中共享第 3 行上下文。

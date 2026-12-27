@@ -12,7 +12,7 @@ use cursor::{Cursor, Cursors};
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
-pub use page::{Block, BlockHit, FileHits, Line, Page};
+pub use page::{Block, BlockHit, FileHits, Line, Page, ScopeStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -197,34 +197,72 @@ impl Budget<'_> {
     }
 }
 
-struct Scope {
+/// Resolve paths before applying any content filter. Keep the original
+/// (segment, document) order so same-name files paginate like any other search.
+fn file_locations(
+    snapshot: &Snapshot,
     root: Option<usize>,
-    file: Option<String>,
-    glob: Option<GlobMatcher>,
+    path: &str,
+    budget: &Budget<'_>,
+) -> Result<Vec<(usize, usize)>, SearchError> {
+    let folded = path.to_ascii_lowercase();
+    let mut files = Vec::new();
+    for (si, segment) in snapshot.segments.iter().enumerate() {
+        budget.check()?;
+        if root.is_none_or(|r| r == segment.root()) {
+            files.extend(
+                segment
+                    .path_ids(&folded)
+                    .iter()
+                    .map(|&id| (si, usize::from(id))),
+            );
+        }
+    }
+    Ok(files)
+}
+
+enum Scope {
+    File(Vec<(usize, usize)>),
+    Broad {
+        root: Option<usize>,
+        glob: Option<GlobMatcher>,
+    },
 }
 
 impl Scope {
-    fn new(config: &Config, request: &SearchRequest) -> Result<Self, SearchError> {
+    fn new(
+        snapshot: &Snapshot,
+        config: &Config,
+        request: &SearchRequest,
+        budget: &Budget<'_>,
+    ) -> Result<Self, SearchError> {
         let root = request
             .root
             .as_ref()
             .map(|name| root_id(config, name))
             .transpose()?;
-        let file = request.file.as_ref().map(|s| s.replace('\\', "/"));
+        if let Some(file) = &request.file {
+            return file_locations(snapshot, root, &file.replace('\\', "/"), budget)
+                .map(Self::File);
+        }
         let glob = request
             .file_pattern
             .as_ref()
             .map(|p| pattern_matcher(p))
             .transpose()
             .map_err(|_| SearchError::Invalid("invalid filePattern glob"))?;
-        Ok(Self { root, file, glob })
+        Ok(Self::Broad { root, glob })
     }
 
-    fn includes_path(&self, path: &str) -> bool {
-        self.file
-            .as_ref()
-            .is_none_or(|f| f.eq_ignore_ascii_case(path))
-            && self.glob.as_ref().is_none_or(|g| g.is_match(path))
+    fn status(&self) -> Option<ScopeStatus> {
+        match self {
+            Self::Broad { .. } => None,
+            Self::File(files) => Some(match files.len() {
+                0 => ScopeStatus::NotInIndex,
+                1 => ScopeStatus::Indexed,
+                _ => ScopeStatus::Ambiguous,
+            }),
+        }
     }
 }
 
@@ -257,11 +295,12 @@ impl Scan<'_> {
         snapshot: &'a Snapshot,
         config: &'a Config,
         request: &SearchRequest,
+        budget: &Budget<'_>,
     ) -> Result<Scan<'a>, SearchError> {
         Ok(Scan {
             snapshot,
             config,
-            scope: Scope::new(config, request)?,
+            scope: Scope::new(snapshot, config, request, budget)?,
             filter: Filter::new(&request.query),
             matcher: Matcher::new(request),
             per_file: request.per_file.unwrap_or(if request.file.is_some() {
@@ -270,6 +309,60 @@ impl Scan<'_> {
                 DEFAULT_PER_FILE
             }),
         })
+    }
+
+    fn visit_candidates(
+        &self,
+        position: Cursor,
+        budget: &Budget<'_>,
+        mut visit: impl FnMut(usize, usize) -> Result<Option<Cursor>, SearchError>,
+    ) -> Result<Option<Cursor>, SearchError> {
+        match &self.scope {
+            Scope::File(files) => {
+                let start = (position.segment, position.file);
+                let first = files.partition_point(|&location| location < start);
+                for &(si, id) in &files[first..] {
+                    budget.check()?;
+                    if self.snapshot.segments[si].is_candidate(&self.filter, id)
+                        && let Some(next) = visit(si, id)?
+                    {
+                        return Ok(Some(next));
+                    }
+                }
+            }
+            Scope::Broad { root, glob } => {
+                for (si, segment) in self
+                    .snapshot
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .skip(position.segment)
+                {
+                    budget.check()?;
+                    if root.is_some_and(|r| r != segment.root()) {
+                        continue;
+                    }
+                    let from = if si == position.segment {
+                        position.file
+                    } else {
+                        0
+                    };
+                    for id in segment.candidates(&self.filter, from) {
+                        budget.check()?;
+                        if glob
+                            .as_ref()
+                            .is_some_and(|g| !g.is_match(segment.docs[id].key.path.as_ref()))
+                        {
+                            continue;
+                        }
+                        if let Some(next) = visit(si, id)? {
+                            return Ok(Some(next));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn round<'a>(
@@ -310,51 +403,34 @@ impl Scan<'_> {
 
         if active.is_empty() {
             let skip = position.round * self.per_file;
-            for (si, segment) in self
-                .snapshot
-                .segments
-                .iter()
-                .enumerate()
-                .skip(position.segment)
-            {
-                budget.check()?;
-                if self.scope.root.is_some_and(|r| r != segment.root()) {
-                    continue;
-                }
-                let start = if si == position.segment {
-                    position.file
+            let next = self.visit_candidates(position, budget, |si, id| {
+                let doc = &self.snapshot.segments[si].docs[id];
+                let within = if si == position.segment && id == position.file {
+                    position.within
                 } else {
                     0
                 };
-                'files: for id in segment.candidates(&self.filter, start) {
-                    budget.check()?;
-                    let doc = &segment.docs[id];
-                    if !self.scope.includes_path(&doc.key.path) {
-                        continue;
-                    }
-                    let within = if si == position.segment && id == position.file {
-                        position.within
-                    } else {
-                        0
-                    };
-                    let mut lines = self.matcher.lines(&doc.text);
-                    for _ in 0..skip + within {
-                        if lines.next_hit(budget)?.is_none() {
-                            continue 'files;
-                        }
-                    }
-                    if let Some(hit) = lines.next_hit(budget)? {
-                        let file = Pending {
-                            segment: si,
-                            id,
-                            lines,
-                            hit,
-                        };
-                        if let Some(next) = take(file, within)? {
-                            return Ok(RoundEnd::Full(next));
-                        }
+                let mut lines = self.matcher.lines(&doc.text);
+                for _ in 0..skip + within {
+                    if lines.next_hit(budget)?.is_none() {
+                        return Ok(None);
                     }
                 }
+                let Some(hit) = lines.next_hit(budget)? else {
+                    return Ok(None);
+                };
+                take(
+                    Pending {
+                        segment: si,
+                        id,
+                        lines,
+                        hit,
+                    },
+                    within,
+                )
+            })?;
+            if let Some(next) = next {
+                return Ok(RoundEnd::Full(next));
             }
         } else {
             for file in active.drain(..) {
@@ -435,8 +511,8 @@ pub(crate) fn run(
     let token = request.cursor.take();
     let binding = cursors.binding(&request, snapshot.stats.generation);
     let position = cursors.parse(token.as_deref(), binding)?;
-    let scan = Scan::new(snapshot, config, &request)?;
-    let mut output = PageBuilder::new(&snapshot.stats, &request);
+    let scan = Scan::new(snapshot, config, &request, budget)?;
+    let mut output = PageBuilder::new(&snapshot.stats, &request, scan.scope.status());
     let next = scan.fill(position, &mut output, budget, MAX_EXTRA_SCAN)?;
     budget.check()?;
     Ok(output.finish(next.map(|cursor| cursors.encode(cursor, binding))))
@@ -463,18 +539,18 @@ mod tests {
             Snapshot::build(&docs, Default::default(), false, None, &Progress::default()).unwrap();
         let config = Config::new(vec![], vec![]).unwrap();
         let q = SearchRequest::new("hit");
-        let scan = Scan::new(&snapshot, &config, &q).unwrap();
         let budget = Budget {
             cancelled: &AtomicBool::new(false),
             deadline: Instant::now() + Duration::from_secs(5),
         };
-        let mut first = PageBuilder::new(&snapshot.stats, &q);
+        let scan = Scan::new(&snapshot, &config, &q, &budget).unwrap();
+        let mut first = PageBuilder::new(&snapshot.stats, &q, scan.scope.status());
         let next = scan
             .fill(Cursor::default(), &mut first, &budget, Duration::ZERO)
             .unwrap()
             .unwrap();
         assert_eq!(first.finish(None).returned_matches, 4);
-        let mut last = PageBuilder::new(&snapshot.stats, &q);
+        let mut last = PageBuilder::new(&snapshot.stats, &q, scan.scope.status());
         assert!(
             scan.fill(next, &mut last, &budget, MAX_EXTRA_SCAN)
                 .unwrap()

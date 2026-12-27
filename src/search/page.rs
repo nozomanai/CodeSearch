@@ -9,6 +9,15 @@ pub(crate) const TEXT_BUDGET: usize = 3500;
 pub(super) const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
+/// How an exact file filter resolves in this snapshot before matching text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeStatus {
+    Indexed,
+    NotInIndex,
+    Ambiguous,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
@@ -16,6 +25,8 @@ pub struct Page {
     /// A newer filesystem version may already be waiting to publish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub updating: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_status: Option<ScopeStatus>,
     pub returned_matches: usize,
     pub has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,11 +179,16 @@ impl Block {
 }
 
 impl PageBuilder {
-    pub fn new(stats: &IndexStats, request: &SearchRequest) -> Self {
+    pub fn new(
+        stats: &IndexStats,
+        request: &SearchRequest,
+        scope_status: Option<ScopeStatus>,
+    ) -> Self {
         let page = Page {
             generation: stats.generation,
             // Reserve the optional flag in case a new generation is published.
             updating: true,
+            scope_status,
             returned_matches: 0,
             has_more: false,
             next_cursor: None,

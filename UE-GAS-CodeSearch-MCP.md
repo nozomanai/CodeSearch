@@ -86,6 +86,8 @@
 {"generation":1,"returnedMatches":0,"hasMore":false,"files":[]}
 ~~~
 
+> **2026-12-27 修复复测**　上面保留的是原始响应。用本机 `UnrealEngine-Angelscript` 的同一份新快照复测，正确路径搜空返回 `scopeStatus: "indexed"`，拼错路径和默认未收录的 `.uplugin` 均返回 `"not_in_index"`。原查询仍命中第 124 行。多文件同名时返回 `"ambiguous"`，详见[精确路径的收录状态](README.md#精确路径的收录状态)。
+
 Git 能确认该 `.uplugin` 受跟踪。对照仓库 [src/config.rs](src/config.rs) 默认扩展名不含 `uplugin`、`uproject`、`ini`，含 `cs`。同次检索在模块 `GameplayAbilities.Build.cs` 中查 `GameplayAbilities` 有 2 条。仅凭零命中无法反推出运行服务的配置。`coverage` 也不列出所有因规则排除的路径。应允许核对当前生效的扩展名和跳过规则。若要覆盖 UE 描述文件，可以做显式可选的 UE 预设，保留已有扩展名。当前 `--extensions` 是替换列表。
 
 **已有效的边界检查**　`contextLines=4` 返回 `invalid_arguments` 并给出 `0..3`。取 2.1 中类名前缀的第一页游标，把上下文从 3 改成 2，得到 `invalid_cursor`。恢复原参数再带原游标，正常取得剩余 6 条。建议保留这种严格绑定。本次未改动索引或重启服务来测试失效场景。

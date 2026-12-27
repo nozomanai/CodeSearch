@@ -8,6 +8,8 @@ mod source;
 
 pub use config::{Config, Root};
 pub use index::{IndexStats, RootStats};
-pub use search::{Block, BlockHit, FileHits, Line, Page, SearchError, SearchFormat, SearchRequest};
+pub use search::{
+    Block, BlockHit, FileHits, Line, Page, ScopeStatus, SearchError, SearchFormat, SearchRequest,
+};
 pub use service::{IndexReport, IndexStatus, Service};
 pub use source::Coverage;

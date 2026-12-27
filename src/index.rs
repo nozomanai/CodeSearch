@@ -48,6 +48,8 @@ pub(crate) struct Snapshot {
 
 pub(crate) struct Segment {
     pub docs: Vec<Arc<Document>>,
+    // Document IDs ordered by ASCII-folded path, with ties in search order.
+    path_order: Box<[u16]>,
     postings: FxHashMap<u32, Vec<u16>>,
     short: ShortTerms,
     source_bytes: usize,
@@ -142,8 +144,11 @@ impl Segment {
             posting_count += list.len();
         }
         let short = ShortTerms::build(docs, postings.keys().copied());
+        let mut path_order: Vec<_> = (0..docs.len() as u16).collect();
+        path_order.sort_by_cached_key(|&id| docs[usize::from(id)].key.path.to_ascii_lowercase());
         Self {
             docs: docs.to_vec(),
+            path_order: path_order.into_boxed_slice(),
             postings,
             short,
             source_bytes,
@@ -153,6 +158,35 @@ impl Segment {
 
     pub fn root(&self) -> usize {
         self.docs[0].key.root
+    }
+
+    /// The caller folds the request once for all segments. Only IDs, not a
+    /// second copy of every path, are retained in the snapshot.
+    pub fn path_ids(&self, folded: &str) -> &[u16] {
+        let path = |id: u16| &self.docs[usize::from(id)].key.path;
+        let start = self.path_order.partition_point(|&id| {
+            path(id)
+                .bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .lt(folded.bytes())
+        });
+        let rest = &self.path_order[start..];
+        let len = rest.partition_point(|&id| path(id).eq_ignore_ascii_case(folded));
+        &rest[..len]
+    }
+
+    /// For a known document, check its postings directly instead of enumerating
+    /// other files or scanning a large source file for an impossible match.
+    pub fn is_candidate(&self, filter: &Filter, id: usize) -> bool {
+        match filter {
+            Filter::Byte(b) => self.short.bytes[*b],
+            Filter::Pair(p) => self.short.pairs[*p],
+            Filter::Grams(keys) => keys.iter().all(|key| {
+                self.postings
+                    .get(key)
+                    .is_some_and(|list| list.binary_search(&(id as u16)).is_ok())
+            }),
+        }
     }
 
     /// Intersect lazily, starting with the shortest posting. Never construct
@@ -349,6 +383,20 @@ mod tests {
             key: Key::new(0, false, name),
             text: text.into(),
         })
+    }
+
+    #[test]
+    fn folded_paths_preserve_raw_document_order_across_case_collisions() {
+        let seg = Segment::build(&[
+            doc("Actor.h", "first"),
+            doc("Z.h", "unrelated"),
+            doc("actor.h", "second"),
+            doc("É.h", "non-ascii"),
+        ]);
+        assert_eq!(seg.path_ids("actor.h"), &[0, 2]);
+        assert_eq!(seg.path_ids("z.h"), &[1]);
+        assert!(seg.path_ids("é.h").is_empty());
+        assert!(seg.path_ids("missing.h").is_empty());
     }
 
     #[test]

@@ -284,6 +284,50 @@ fn handshake_list_query_paginate_and_close() {
 }
 
 #[test]
+fn exact_file_status_is_independent_of_matches_and_disk_state() {
+    let dir = tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.arg("--no-watch");
+    for root in ["Game", "Engine"] {
+        let base = dir.path().join(root);
+        fs::create_dir_all(base.join("Plugins")).unwrap();
+        fs::write(base.join("Plugins/Task.cpp"), format!("{root}\nTick()")).unwrap();
+        fs::write(base.join("Plugins/Task.uplugin"), "FileVersion").unwrap();
+        cmd.arg("--project-root").arg(base);
+    }
+    let mut client = Client::spawn(cmd, None);
+    for (file, query, status) in [
+        ("Plugins/Task.cpp", "NoSuchAbility_4755XYZ", "indexed"),
+        ("Plugins/Task_TYPO.cpp", "Tick", "not_in_index"),
+        ("Plugins/Task.uplugin", "FileVersion", "not_in_index"),
+    ] {
+        let args = json!({"query":query,"root":"game","file":file});
+        let reply = client.call(json!(1), args);
+        assert_eq!(reply["result"]["isError"], false);
+        let page = content(&reply);
+        assert_eq!(page["returnedMatches"], 0);
+        assert_eq!(page["files"], json!([]));
+        assert_eq!(page["hasMore"], false);
+        assert_eq!(page["scopeStatus"], status, "{file}");
+    }
+
+    fs::remove_file(dir.path().join("Game/Plugins/Task.cpp")).unwrap();
+    let args = json!({"query":"Game","file":"plugins\\TASK.cpp"});
+    let page = content(&client.call(json!(2), args));
+    assert_eq!(page["scopeStatus"], "ambiguous");
+    assert_eq!(page["returnedMatches"], 1);
+    assert_eq!(page["files"][0]["root"], "Game");
+    for args in [
+        json!({"query":"missing"}),
+        json!({"query":"missing","filePattern":"Plugins/*.cpp"}),
+    ] {
+        let page = content(&client.call(json!(3), args));
+        assert!(page.get("scopeStatus").is_none());
+    }
+    client.close();
+}
+
+#[test]
 fn blocks_deduplicate_context_across_rounds_and_preserve_hit_positions() {
     let dir = tempdir().unwrap();
     let mut rows = [""; 20];
@@ -406,12 +450,14 @@ fn errors_and_oversized_frames_do_not_break_next_call() {
 #[test]
 fn long_lines_and_context_fit_the_wire_limit_without_losing_matches() {
     let mut client = Client::new();
-    let mut args = json!({"query":"Quoted","limit":50,"perFile":50,"contextLines":3});
+    let mut args =
+        json!({"query":"Quoted","file":"角色.h","limit":50,"perFile":50,"contextLines":3});
     let mut collected = HashSet::new();
     loop {
         let response = client.call(json!("a".repeat(180)), args.clone());
         assert_eq!(response["result"]["isError"], false);
         let page = content(&response);
+        assert_eq!(page["scopeStatus"], "indexed");
         for line in page["files"][0]["matches"].as_array().unwrap() {
             assert!(line["text"].as_str().unwrap().contains("Quoted"));
             assert!(collected.insert(line["line"].as_u64().unwrap()));

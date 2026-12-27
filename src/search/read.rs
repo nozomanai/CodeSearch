@@ -2,6 +2,7 @@
 use super::{
     Budget, SearchError,
     cursor::{self, Cursors},
+    file_locations,
     page::{BOOKMARK_RESERVE, TEXT_BUDGET, wire_bytes},
     root_id, validate_path,
 };
@@ -82,24 +83,12 @@ fn find<'a>(
     {
         return Ok(&segment.docs[j]);
     }
-    // Raw path order is not ASCII-folded order. Prefer the exact spelling from
-    // search_source, otherwise allow a unique folded match in this root/tier.
-    let mut found = None;
-    for s in segments
-        .iter()
-        .filter(|s| s.docs[0].key.group() == key.group())
-    {
-        budget.check()?;
-        for doc in &s.docs {
-            if doc.key.path.eq_ignore_ascii_case(&key.path) {
-                if found.is_some() {
-                    return Err(SearchError::Ambiguous);
-                }
-                found = Some(doc.as_ref());
-            }
-        }
+    // Without the original spelling, only a unique folded match is safe to read.
+    match file_locations(snapshot, Some(key.root), &key.path, budget)?.as_slice() {
+        [] => Err(SearchError::NotIndexed),
+        &[(si, id)] => Ok(&segments[si].docs[id]),
+        _ => Err(SearchError::Ambiguous),
     }
-    found.ok_or(SearchError::NotIndexed)
 }
 
 // No retained line table. The cursor points into the original (possibly CRLF) text.
