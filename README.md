@@ -19,6 +19,14 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 ## 在 Windows 上使用
 
+### 在面板中编辑文件后缀
+
+打开 `bin\CodeSearchPanel.exe`，在「索引管理」的目录列表上方查看当前文件后缀和数量。点击「编辑」可增删后缀，使用逗号、空格或换行分隔。允许带前导点，忽略 ASCII 大小写并自动去重。例如 `.CPP, h, ini` 会只收录这三种后缀。至少保留一种后缀。
+
+点击「保存并应用」（`Ctrl+Enter`）后，全部项目和引擎目录共用新列表，运行中的索引自动重建，已停止的索引保持停止。点击「恢复默认」再保存即可恢复[默认列表](#收录范围)。点击「取消」或按 Esc 放弃本次修改。
+
+自定义列表随目录配置保存在 `%LOCALAPPDATA%\CodeSearch\panel.json`。未自定义的面板（包括旧版配置）自动采用新版默认值。单独启动的命令行服务通过 `--extensions` 设置自己的收录范围。
+
 ### 桌面面板手动测试 MCP
 
 打开 `bin\CodeSearchPanel.exe`，在「索引管理」中添加或拖入源码目录。进入「搜索测试」（`Ctrl+4`），输入关键词后按 Enter。测试通过面板的本机 MCP 管道发起，复用当前索引，每次调用临时占用一个连接。无需另起服务或配置 AI 客户端。
@@ -261,14 +269,14 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 | `rulesTruncated` | 响应限制为 4 KiB。超出预算或含绝对路径等无法公开的规则时，只返回可展示的完整条目并标记 `true`。此时不能据列表缺项判断收录范围 |
 | `coverage`、`coverageScope` | `global` 表示所有根合计的 `unreadable`、`tooLarge`、`binary` 和 `lossy`，包括零值。没有可读快照时，`generation` 和 `coverage` 均为 `null` |
 
-例如，默认配置的 `extensions` 不含 `ini`，所以 `Engine/Config/BaseEngine.ini` 不会被收录。若已启用 `ini`，可在 `search_source` 中指定相同的 `root` 和精确的 `file`，通过 [`scopeStatus`](#精确路径的收录状态) 核实具体文件。未知根或额外参数返回 `invalid_arguments`，桌面面板没有活动索引时返回 `unavailable`。
+默认收录 `ini`、`uproject` 和 `uplugin`。例如，要核实 `Engine/Config/BaseEngine.ini` 是否已收录，可在 `search_source` 中指定相同的 `root` 和精确的 `file`，查看 [`scopeStatus`](#精确路径的收录状态)。未知根或额外参数返回 `invalid_arguments`，桌面面板没有活动索引时返回 `unavailable`。
 
 ## 收录范围
 
 `--project-root` 和 `--engine-root` 都可重复指定，根目录不可重叠。均未传入时取进程工作目录。默认递归搜索以下扩展名。
 
 ~~~text
-c cc cpp cxx h hh hpp hxx inl ipp tpp ixx cppm m mm inc usf ush hlsl hlsli glsl cs as rs
+as c cc cpp cppm cs cxx glsl h hh hlsl hlsli hpp hxx inc ini inl ipp ixx m mm rs tpp uplugin uproject usf ush
 ~~~
 
 - `--extensions cpp,h,inl,ini` **替换**默认列表。`--exclude "**/ThirdParty/**"` 增加排除规则，可重复。`--max-file-mib` 默认 32，接受 1–1024。

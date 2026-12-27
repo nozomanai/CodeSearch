@@ -8,10 +8,12 @@ use std::{
 // Drive real child controls in an invisible test window. Never touch the user's
 // single-instance mutex, desktop pipe, tray icon or saved panel configuration.
 #[test]
-fn search_fields_enter_paging_and_json_views() -> Result<()> {
+fn search_fields_paging_json_and_extension_edits() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("Game");
     fs::create_dir(&root)?;
+    fs::write(root.join("DefaultEngine.ini"), "EngineMarker")?;
+    fs::write(root.join("other.txt"), "CustomMarker")?;
     fs::write(
         root.join("角色.cpp"),
         "void Tick() {\n    Player.Tick();\n}\n",
@@ -96,6 +98,7 @@ fn search_fields_enter_paging_and_json_views() -> Result<()> {
             access(|a| a.view.probe.poll());
         }
     };
+    draw(1050, 690, 1.)?;
     let targets = draw(760, 540, 1.)?;
     click(control(&targets, Action::Page(Page::Search)));
     let targets = draw(760, 540, 1.)?;
@@ -166,11 +169,80 @@ fn search_fields_enter_paging_and_json_views() -> Result<()> {
             .any(|t| t.action == Action::Edit(Field::Output))
     );
     click(control(&targets, Action::Page(Page::Index)));
-    assert!(
-        !draw(760, 540, 1.)?
-            .iter()
-            .any(|t| matches!(t.action, Action::Edit(_)))
+    let targets = draw(760, 540, 1.)?;
+    assert!(!targets.iter().any(|t| matches!(t.action, Action::Edit(_))));
+    click(control(&targets, Action::EditExtensions));
+    let targets = draw(760, 540, 1.)?;
+    let field = control(&targets, Action::Edit(Field::Extensions));
+    let defaults = codesearch::Config::DEFAULT_EXTENSIONS.join(", ");
+    assert_eq!(edits::text(field), defaults);
+    assert!(!buttons::preprocess(
+        hwnd,
+        &MSG {
+            hwnd: field,
+            ..enter
+        }
+    ));
+    let replace = |field, text: &str| {
+        edits::select_all(field);
+        let text = HSTRING::from(text);
+        // SAFETY: the edit copies this UTF-16 buffer synchronously and sends EN_CHANGE.
+        unsafe {
+            SendMessageW(
+                field,
+                windows::Win32::UI::Controls::EM_REPLACESEL,
+                None,
+                Some(LPARAM(text.as_ptr() as isize)),
+            );
+        }
+    };
+    replace(field, "txt");
+    click(control(&targets, Action::CancelExtensions));
+    let targets = draw(1575, 1035, 1.5)?;
+    click(control(&targets, Action::EditExtensions));
+    let targets = draw(1575, 1035, 1.5)?;
+    let field = control(&targets, Action::Edit(Field::Extensions));
+    assert_eq!(edits::text(field), defaults);
+    replace(field, ".TXT，txt");
+    click(control(&targets, Action::SaveExtensions));
+    let wait_files = |count| {
+        let start = Instant::now();
+        loop {
+            let ready = access(|app| {
+                app.tick();
+                assert!(app.deferred_error.is_none(), "{:?}", app.deferred_error);
+                !app.view.controller.busy()
+                    && app
+                        .view
+                        .controller
+                        .report()
+                        .is_some_and(|r| r.stats.files == count)
+            });
+            if ready == Some(true) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_files(1);
+    let settings: serde_json::Value = serde_json::from_slice(&fs::read(root.join("test.json"))?)?;
+    assert_eq!(settings["extensions"], serde_json::json!(["txt"]));
+    let targets = draw(760, 540, 1.)?;
+    click(control(&targets, Action::EditExtensions));
+    let targets = draw(760, 540, 1.)?;
+    assert_eq!(
+        edits::text(control(&targets, Action::Edit(Field::Extensions))),
+        "txt"
     );
+    click(control(&targets, Action::ResetExtensions));
+    let targets = draw(760, 540, 1.)?;
+    assert_eq!(
+        edits::text(control(&targets, Action::Edit(Field::Extensions))),
+        defaults
+    );
+    click(control(&targets, Action::SaveExtensions));
+    wait_files(2);
     PANEL.with(|cell| cell.take());
     // SAFETY: all child windows belong to this thread and are destroyed with hwnd.
     unsafe {

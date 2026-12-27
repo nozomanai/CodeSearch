@@ -164,6 +164,7 @@ pub(super) fn preprocess(hwnd: HWND, msg: &MSG) -> bool {
                 }
                 VK_RETURN => match access(|app| app.buttons.action(msg.hwnd)).flatten() {
                     Some(Action::Edit(Field::Output)) => None,
+                    Some(Action::Edit(Field::Extensions)) => down(VK_CONTROL).then_some(Action::SaveExtensions),
                     Some(Action::Edit(_)) => Some(Action::Test(Call::Search)),
                     other => other,
                 },
@@ -177,9 +178,11 @@ pub(super) fn preprocess(hwnd: HWND, msg: &MSG) -> bool {
                 VK_3 if down(VK_CONTROL) => Some(Action::Page(Page::Connection)),
                 VK_4 if down(VK_CONTROL) => Some(Action::Page(Page::Search)),
                 VK_F5 => Some(Action::Rebuild),
-                VK_PRIOR | VK_NEXT if access(|a| a.view.page) == Some(Page::Index) => {
+                VK_PRIOR | VK_NEXT if access(|a| a.view.page == Page::Index && a.view.extension_draft.is_none()) == Some(true) => {
                     Some(if key == VK_PRIOR { Action::Previous } else { Action::Next })
                 }
+                VK_ESCAPE if access(|a| a.view.page == Page::Index && a.view.extension_draft.is_some()
+                    && !a.view.saving_extensions) == Some(true) => Some(Action::CancelExtensions),
                 VK_ESCAPE => {
                     hide(hwnd);
                     return true;

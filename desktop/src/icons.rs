@@ -5,7 +5,7 @@ use tiny_skia::{PathBuilder, Transform};
 #[derive(Clone, Copy)]
 pub enum Icon {
     Grid, Pulse, Link, Folder, Files, Layers, Chip, Plus, Refresh, Stop, Play,
-    Copy, Tray, More, Left, Right, Check, Down, Eye, Search,
+    Copy, Tray, More, Left, Right, Check, Down, Eye, Search, Edit,
 }
 
 impl Canvas<'_> {
@@ -19,6 +19,11 @@ impl Canvas<'_> {
             for &(x, y) in &points[1..] { path.line_to(x, y); }
         };
         match icon {
+            Edit => {
+                line(&mut path, &[(3., 21.), (4.5, 15.), (16.5, 3.), (21., 7.5), (9., 19.5)]);
+                path.close();
+                line(&mut path, &[(13.5, 6.), (18., 10.5)]);
+            }
             Search => {
                 path.push_circle(10., 10., 7.2);
                 line(&mut path, &[(15.2, 15.2), (21., 21.)]);

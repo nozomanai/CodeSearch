@@ -95,7 +95,17 @@ impl Panel {
     }
 
     fn tick(&mut self) -> Option<anyhow::Error> {
-        if let Err(e) = self.view.controller.refresh() { self.deferred_error = Some(e); }
+        let result = self.view.controller.refresh();
+        if self.view.saving_extensions && !self.view.controller.busy() {
+            self.view.saving_extensions = false;
+            if result.is_ok() {
+                self.view.close_extensions();
+                if self.view.controller.problem().is_none() {
+                    self.view.notice("文件后缀已保存");
+                }
+            }
+        }
+        if let Err(e) = result { self.deferred_error = Some(e); }
         self.view.probe.poll();
         self.schedule();
         if !self.visible() {

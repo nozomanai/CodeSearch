@@ -1,4 +1,4 @@
-//! Persistent directory selection and the single, in-process index owner.
+//! Persistent index settings and the single, in-process index owner.
 //! No filesystem operations or potentially long teardown on the window thread.
 use anyhow::{Context, Result, bail, ensure};
 use codesearch::{Config, IndexReport, IndexStatus, Service, mcp::shared::LocalHost};
@@ -28,8 +28,24 @@ pub struct Directory {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Settings {
     directories: Vec<Directory>,
+    // Omit overrides that match the defaults so upgrades can add new types.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extensions: Vec<String>,
     #[serde(default)]
     stopped: bool,
+}
+
+pub fn parse_extensions(text: &str) -> Result<Vec<String>> {
+    let mut extensions = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || ",，;；、".contains(c)).filter(|s| !s.is_empty()) {
+        let invalid = || anyhow::anyhow!("无效的文件后缀「{token}」。请只填写后缀，例如 cpp、h、ini。");
+        ensure!(!token.contains([':', '<', '>', '"', '|']), invalid());
+        extensions.push(Config::normalize_extension(token).map_err(|_| invalid())?);
+    }
+    ensure!(!extensions.is_empty(), "请至少填写一个文件后缀，或点击「恢复默认」。");
+    extensions.sort_unstable();
+    extensions.dedup();
+    Ok(extensions)
 }
 
 pub enum Change {
@@ -37,6 +53,7 @@ pub enum Change {
     Add(Vec<PathBuf>, bool),
     Remove(usize),
     SwitchType(usize),
+    Extensions(Vec<String>),
     Stop,
     Rebuild,
 }
@@ -44,8 +61,15 @@ pub enum Change {
 impl Settings {
     fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("配置格式有误，请检查 {}", path.display())),
+            Ok(bytes) => {
+                let mut settings: Self = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("配置格式有误，请检查 {}", path.display()))?;
+                if !settings.extensions.is_empty() {
+                    settings.extensions = parse_extensions(&settings.extensions.join(" "))
+                        .with_context(|| format!("请检查 {} 中的文件后缀。", path.display()))?;
+                }
+                Ok(settings)
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err).with_context(|| format!("无法读取 {}", path.display())),
         }
@@ -84,6 +108,9 @@ impl Settings {
                 let dir = self.directories.get_mut(i).context("目录已移除。")?;
                 dir.engine = !dir.engine;
             }
+            Change::Extensions(extensions) => {
+                self.extensions = if extensions == Config::DEFAULT_EXTENSIONS { Vec::new() } else { extensions };
+            }
             Change::Stop => self.stopped = true,
             Change::Rebuild => self.stopped = false,
         }
@@ -116,7 +143,8 @@ impl Settings {
         if self.stopped || projects.is_empty() && engines.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Config::new(projects, engines).context("无法载入目录，请检查路径和访问权限。")?))
+        let config = Config::new(projects, engines).context("无法载入目录，请检查路径和访问权限。")?;
+        Ok(Some(config.extensions(&self.extensions)?))
     }
 }
 
@@ -139,7 +167,7 @@ impl Session {
         let config = self.settings.prepare()?;
         if save {
             self.settings.save(path)
-                .with_context(|| format!("无法保存目录配置。\n{}", path.display()))?;
+                .with_context(|| format!("无法保存索引配置。\n{}", path.display()))?;
         }
         // Validation and persistence above are transactional with respect to
         // the running service. A bad selection must not interrupt searches.
@@ -178,6 +206,8 @@ impl Session {
 #[derive(Default)]
 pub struct Controller {
     session: Session,
+    #[cfg(test)]
+    test_endpoint: Option<(PathBuf, String)>,
     pending: Option<Receiver<Result<Session>>>,
     restore_failed: bool,
     pub status: Option<IndexStatus>,
@@ -188,9 +218,10 @@ impl Controller {
     #[cfg(test)]
     pub fn with_test_directory(path: &Path) -> Result<Self> {
         let pipe = format!("panel-ui-test-{}", std::process::id());
-        let session = Session::default().apply(&path.join("test.json"), &pipe, Change::Add(vec![path.into()], false))?;
+        let file = path.join("test.json");
+        let session = Session::default().apply(&file, &pipe, Change::Add(vec![path.into()], false))?;
         session.service.as_ref().context("test index")?.wait_ready(std::time::Duration::from_secs(5))?;
-        let mut controller = Self { session, ..Self::default() };
+        let mut controller = Self { session, test_endpoint: Some((file, pipe)), ..Self::default() };
         controller.refresh()?;
         Ok(controller)
     }
@@ -201,6 +232,15 @@ impl Controller {
 
     pub fn directories(&self) -> &[Directory] {
         &self.session.settings.directories
+    }
+
+    pub fn extensions(&self) -> Vec<&str> {
+        let extensions = &self.session.settings.extensions;
+        if extensions.is_empty() {
+            Config::DEFAULT_EXTENSIONS.to_vec()
+        } else {
+            extensions.iter().map(String::as_str).collect()
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -240,12 +280,18 @@ impl Controller {
             bail!("为保留原有配置，请修复设置文件后重启面板。");
         }
         let session = self.session.clone();
-        let path = PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到本地应用数据目录。")?)
-            .join("CodeSearch").join("panel.json");
+        #[cfg(not(test))]
+        let (path, pipe) = (
+            PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到本地应用数据目录。")?)
+                .join("CodeSearch").join("panel.json"),
+            PIPE.to_owned(),
+        );
+        #[cfg(test)]
+        let (path, pipe) = self.test_endpoint.clone().context("missing test endpoint")?;
         let (tx, rx) = mpsc::sync_channel(1);
         self.restore_failed = matches!(change, Change::Restore);
         thread::Builder::new().name("codesearch-control".into()).spawn(move || {
-            let _ = tx.send(session.apply(&path, PIPE, change));
+            let _ = tx.send(session.apply(&path, &pipe, change));
         })?;
         self.pending = Some(rx);
         Ok(())
@@ -295,7 +341,44 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn edit_restore_and_stop_only_persist_the_directory_selection() {
+    fn extension_input_normalizes_separators_case_and_duplicates() {
+        assert_eq!(parse_extensions(" .CPP，H; ini\r\n.cpp、.INI；rs ").unwrap(), ["cpp", "h", "ini", "rs"]);
+        for bad in ["", ", ; ", ".", "*.ini", "foo/bar", "foo\\bar", "file.h", "x:txt", "h | cpp"] {
+            assert!(parse_extensions(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_extensions(&Config::DEFAULT_EXTENSIONS.join(", ")).unwrap(), Config::DEFAULT_EXTENSIONS);
+    }
+
+    #[test]
+    fn extensions_follow_legacy_settings_stop_restore_and_reset() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("panel.json");
+        let game = tmp.path().join("Game");
+        fs::create_dir(&game).unwrap();
+        for name in ["Game.uproject", "Task.uplugin", "Engine.ini", "code.cpp", "other.txt"] {
+            fs::write(game.join(name), "Marker").unwrap();
+        }
+        fs::write(&file, r#"{"directories":[]}"#).unwrap();
+        let pipe = format!("extension-test-{}", std::process::id());
+        let apply = |s: Session, change| s.apply(&file, &pipe, change).unwrap();
+        let count = |s: &Session| s.service.as_ref().unwrap().wait_ready(Duration::from_secs(5)).unwrap().files;
+        let old = apply(Session::default(), Change::Restore);
+        let active = apply(old, Change::Add(vec![game], false));
+        assert_eq!(count(&active), 4);
+        let stopped = apply(active, Change::Stop);
+        let edited = apply(stopped, Change::Extensions(parse_extensions(".txt, ini").unwrap()));
+        assert!(edited.settings.stopped && edited.service.is_none());
+        let restored = apply(edited, Change::Restore);
+        assert!(restored.service.is_none());
+        let resumed = apply(restored, Change::Rebuild);
+        assert_eq!(count(&resumed), 2);
+        let reset = apply(resumed, Change::Extensions(parse_extensions(&Config::DEFAULT_EXTENSIONS.join(" ")).unwrap()));
+        assert_eq!(count(&reset), 4);
+        assert!(!fs::read_to_string(file).unwrap().contains("extensions"));
+    }
+
+    #[test]
+    fn edit_restore_and_stop_only_persist_index_settings() {
         let tmp = tempdir().unwrap();
         let file = tmp.path().join("app/panel.json");
         let game = tmp.path().join("角色 项目");

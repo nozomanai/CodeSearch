@@ -541,14 +541,17 @@ fn exact_file_status_is_independent_of_matches_and_disk_state() {
         let base = dir.path().join(root);
         fs::create_dir_all(base.join("Plugins")).unwrap();
         fs::write(base.join("Plugins/Task.cpp"), format!("{root}\nTick()")).unwrap();
-        fs::write(base.join("Plugins/Task.uplugin"), "FileVersion").unwrap();
+        fs::write(base.join("Plugins/Task.txt"), "FileVersion").unwrap();
+        for file in ["Plugins/Task.uplugin", "Game.uproject", "DefaultEngine.INI"] {
+            fs::write(base.join(file), "FileVersion").unwrap();
+        }
         cmd.arg("--project-root").arg(base);
     }
     let mut client = Client::spawn(cmd, None);
     for (file, query, status) in [
         ("Plugins/Task.cpp", "NoSuchAbility_4755XYZ", "indexed"),
         ("Plugins/Task_TYPO.cpp", "Tick", "not_in_index"),
-        ("Plugins/Task.uplugin", "FileVersion", "not_in_index"),
+        ("Plugins/Task.txt", "FileVersion", "not_in_index"),
     ] {
         let args = json!({"query":query,"root":"game","file":file});
         let reply = client.call(json!(1), args);
@@ -558,6 +561,12 @@ fn exact_file_status_is_independent_of_matches_and_disk_state() {
         assert_eq!(page["files"], json!([]));
         assert_eq!(page["hasMore"], false);
         assert_eq!(page["scopeStatus"], status, "{file}");
+    }
+    for file in ["Plugins/Task.uplugin", "Game.uproject", "DefaultEngine.INI"] {
+        let args = json!({"query":"FileVersion","root":"game","file":file});
+        let page = content(&client.call(json!(1), args));
+        assert_eq!(page["scopeStatus"], "indexed", "{file}");
+        assert_eq!(page["returnedMatches"], 1);
     }
 
     fs::remove_file(dir.path().join("Game/Plugins/Task.cpp")).unwrap();
@@ -671,8 +680,9 @@ fn modern_discovery_and_version_errors() {
         assert!(info["buildCommit"].is_null());
     }
     let extensions = info["extensions"].as_array().unwrap();
-    assert!(extensions.contains(&json!("cpp")));
-    assert!(!extensions.contains(&json!("ini")));
+    for ext in ["cpp", "ini", "uproject", "uplugin"] {
+        assert!(extensions.contains(&json!(ext)), "{ext}");
+    }
     assert_eq!(info["maxFileMiB"], 32);
     assert_eq!(info["excludePatterns"], json!([]));
     assert_eq!(info["rulesTruncated"], false);
@@ -824,7 +834,7 @@ fn reads_exact_snapshot_ranges_without_changing_the_index_or_reopening_files() {
             format!("\u{feff}{root}\r\n\r\n{lines}尾"),
         )
         .unwrap();
-        fs::write(base.join("excluded.ini"), "private").unwrap();
+        fs::write(base.join("excluded.txt"), "private").unwrap();
         cmd.arg("--project-root").arg(base);
     }
     let mut client = Client::spawn(cmd, None);
@@ -865,7 +875,7 @@ fn reads_exact_snapshot_ranges_without_changing_the_index_or_reopening_files() {
     }
     args["startLine"] = json!(1);
     for file in [
-        "excluded.ini",
+        "excluded.txt",
         "../Game/Plugins/Test.cpp",
         "Plugins/Typo.cpp",
     ] {

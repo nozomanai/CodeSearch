@@ -65,6 +65,10 @@ pub enum Action {
     PickMenu,
     Stop,
     Rebuild,
+    EditExtensions,
+    ResetExtensions,
+    CancelExtensions,
+    SaveExtensions,
     Row(usize),
     Filter(Filter),
     Previous,
@@ -106,6 +110,8 @@ pub struct View {
     pub filter: Filter,
     pub first: usize,
     pub page_size: usize,
+    pub extension_draft: Option<String>,
+    pub saving_extensions: bool,
     pub toml: bool,
     pub probe: Probe,
     pub focus: Option<Field>,
@@ -133,8 +139,19 @@ impl View {
 
     pub fn select(&mut self, page: Page) {
         self.page = page;
-        self.focus = (page == Page::Search).then_some(Field::Query);
+        self.focus = match page {
+            Page::Search => Some(Field::Query),
+            Page::Index if self.extension_draft.is_some() => Some(Field::Extensions),
+            _ => None,
+        };
         self.hover = None;
+    }
+
+    pub fn close_extensions(&mut self) {
+        self.extension_draft = None;
+        if self.focus == Some(Field::Extensions) {
+            self.focus = None;
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -142,7 +159,7 @@ impl View {
     }
 
     pub fn turn_page(&mut self, next: bool) {
-        if self.page == Page::Index {
+        if self.page == Page::Index && self.extension_draft.is_none() {
             if next {
                 if self.first + self.page_size < self.count() { self.first += self.page_size; }
             } else {

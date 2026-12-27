@@ -40,6 +40,7 @@ pub enum Output {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
+    Extensions,
     Query,
     Path,
     Limit,
@@ -193,7 +194,7 @@ impl Probe {
             Field::PerFile => &mut self.form.per_file,
             Field::Context => &mut self.form.context,
             Field::Cursor => &mut self.form.cursor,
-            Field::Output => return,
+            Field::Output | Field::Extensions => return,
         };
         *dest = text;
     }

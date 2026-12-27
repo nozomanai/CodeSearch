@@ -59,7 +59,7 @@ impl Font {
 }
 
 #[derive(Clone, Copy)]
-pub enum Align { Left, Center, Right, Path }
+pub enum Align { Left, Center, Right, Path, Wrap }
 
 struct Label {
     area: RECT,
@@ -141,17 +141,25 @@ impl Surface {
             handle
         };
         let align = match label.align {
-            Align::Left => DT_LEFT,
+            Align::Left | Align::Wrap => DT_LEFT,
             Align::Center => DT_CENTER,
             Align::Right => DT_RIGHT,
             Align::Path => DT_PATH_ELLIPSIS,
         };
-        let flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | align;
+        let mut flags = DT_NOPREFIX | DT_END_ELLIPSIS | align;
         // SAFETY: both the text slice and rect are valid for the call.
         // No DT_MODIFYSTRING, so DrawText cannot write beyond the text.
         unsafe {
             let old = SelectObject(self.dc, font.into());
             SetTextColor(self.dc, COLORREF(label.rgb.swap_bytes() >> 8));
+            if matches!(label.align, Align::Wrap) {
+                let mut bounds = label.area;
+                DrawTextW(self.dc, &mut label.text, &mut bounds, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                label.area.top += (label.area.bottom - bounds.bottom).max(0) / 2;
+                flags |= DT_WORDBREAK;
+            } else {
+                flags |= DT_VCENTER | DT_SINGLELINE;
+            }
             DrawTextW(self.dc, &mut label.text, &mut label.area, flags);
             SelectObject(self.dc, old);
         }

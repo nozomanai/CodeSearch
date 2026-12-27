@@ -25,7 +25,7 @@ impl Scene<'_, '_> {
         }
         let controller = &self.v.controller;
         let (detail, color) = if controller.busy() {
-            ("正在应用目录配置…".to_owned(), BLUE)
+            ("正在应用索引配置…".to_owned(), BLUE)
         } else if controller.directories().iter().any(|d| d.root.is_none()) {
             ("存在不可用目录，恢复后请重建索引".to_owned(), GOLD)
         } else {
@@ -76,7 +76,63 @@ impl Scene<'_, '_> {
                 col - 2. * padding, 39.), value, Number(font_size), INK, Left);
         }
         let top = metrics_y + metrics_h + if short { 15. } else { 22. };
-        self.table(rect(x, top, width, self.h - top - FOOT - if short { 14. } else { 22. }));
+        let area = rect(x, top, width, self.h - top - FOOT - if short { 14. } else { 22. });
+        self.card(area);
+        if self.v.extension_draft.is_some() && !self.v.saving_extensions {
+            self.extension_editor(area);
+        } else {
+            let height = if short { 56. } else { 64. };
+            self.extension_summary(rect(x, top, width, height));
+            self.table(rect(x, top + height, width, area.h - height));
+        }
+    }
+
+    fn extension_summary(&mut self, area: Rect) {
+        let x = area.x + 20.;
+        let right = area.x + area.w - 20.;
+        let mid = area.y + area.h * 0.5;
+        let extensions = self.v.controller.extensions();
+        self.c.text(rect(x, area.y, 72., area.h), "文件后缀", Bold(16), INK, Left);
+        let number = grouped(extensions.len());
+        let badge = rect(x + 75., mid - 11., number.len() as f32 * 8. + 15., 22.);
+        self.c.fill(badge, 7., SKY);
+        self.c.text(badge, number, Number(13), BLUE, Center);
+        let start = badge.x + badge.w + 16.;
+        self.c.text(rect(start, area.y + 4., right - start - 96., area.h - 8.),
+            extensions.join(", "), Ui(14), TEXT, Wrap);
+        if !self.v.controller.busy() {
+            self.button(Action::EditExtensions, rect(right - 80., mid - 16., 80., 32.), Icon::Edit, "编辑", false);
+        }
+        self.c.fill(rect(x, area.y + area.h - 1., right - x, 1.), 0., LINE);
+    }
+
+    fn extension_editor(&mut self, area: Rect) {
+        let x = area.x + 20.;
+        let w = area.w - 40.;
+        let right = x + w;
+        let bottom = area.y + area.h;
+        self.c.text(rect(x, area.y, 120., 54.), "编辑文件后缀", Bold(16), INK, Left);
+        self.c.text(rect(x + 120., area.y, w - 120., 54.),
+            "用逗号、空格或换行分隔，可带点号，例如 .cpp, h, ini", Ui(13), GRAY, Right);
+        let input = rect(x, area.y + 54., w, area.h - 152.);
+        let border = if self.v.focus == Some(Field::Extensions) { BLUE } else { BORDER };
+        self.c.border(input, 7., WHITE, border);
+        self.target(Action::Edit(Field::Extensions), input.inset(12., 10.),
+            self.v.extension_draft.clone().unwrap_or_default());
+        let hint = if self.v.controller.running() {
+            "适用于全部项目和引擎目录。保存后将自动重建索引。"
+        } else {
+            "适用于全部项目和引擎目录。下次启动索引时生效。"
+        };
+        self.c.text(rect(x, bottom - 96., w, 36.), hint, Ui(13), GRAY, Left);
+        let y = bottom - 54.;
+        self.button(Action::ResetExtensions, rect(x, y, 116., 36.), Icon::Refresh, "恢复默认", false);
+        self.button(Action::CancelExtensions, rect(right - 226., y, 84., 36.), Icon::Left, "取消", false);
+        if self.v.controller.busy() {
+            self.c.text(rect(right - 130., y, 130., 36.), "请稍候…", Ui(14), BLUE, Center);
+        } else {
+            self.button(Action::SaveExtensions, rect(right - 130., y, 130., 36.), Icon::Check, "保存并应用", true);
+        }
     }
 
     fn pick_button(&mut self, area: Rect, title: &str) {
@@ -92,7 +148,6 @@ impl Scene<'_, '_> {
     }
 
     fn table(&mut self, area: Rect) {
-        self.card(area);
         let compact = self.h < 620.;
         let title_h = if compact { 51. } else { 60. };
         let header_h = if compact { 32. } else { 36. };

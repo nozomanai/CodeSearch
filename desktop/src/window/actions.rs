@@ -13,6 +13,31 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
         Action::Page(p) => edit(|v| v.select(p)),
         Action::ServiceMenu => service_menu(hwnd, anchor)?,
         Action::Stop => submit(Change::Stop)?,
+        Action::EditExtensions => edit(|v| {
+            v.extension_draft = Some(v.controller.extensions().join(", "));
+            v.focus = Some(Field::Extensions);
+        }),
+        Action::ResetExtensions => edit(|v| {
+            v.extension_draft = Some(codesearch::Config::DEFAULT_EXTENSIONS.join(", "));
+            v.focus = Some(Field::Extensions);
+        }),
+        Action::CancelExtensions => edit(View::close_extensions),
+        Action::SaveExtensions => {
+            let Some(extensions) = access(|app| {
+                let v = &app.view;
+                if v.controller.busy() { return None; }
+                Some(model::parse_extensions(v.extension_draft.as_deref()?))
+            }).flatten() else { return Ok(()) };
+            let extensions = extensions?;
+            if access(|app| app.view.controller.extensions() == extensions) == Some(true) {
+                edit(|v| {
+                    v.close_extensions();
+                    v.notice("文件后缀未变化");
+                });
+            } else {
+                submit(Change::Extensions(extensions))?;
+            }
+        }
         Action::Rebuild => {
             if access(|a| a.view.controller.directories().is_empty()) == Some(true) {
                 pick(hwnd, false)?;
@@ -139,7 +164,9 @@ fn edit(f: impl FnOnce(&mut View)) {
 pub(super) fn submit(change: Change) -> Result<()> {
     access(|app| -> Result<()> {
         let reset = matches!(change, Change::Add(..) | Change::SwitchType(_));
+        let extensions = matches!(change, Change::Extensions(_));
         app.view.controller.submit(change)?;
+        app.view.saving_extensions = extensions;
         app.view.probe.changed();
         app.view.probe.form.root = None;
         if reset {

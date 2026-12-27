@@ -7,8 +7,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 
-const EXTENSIONS: &str =
-    "c cc cpp cxx h hh hpp hxx inl ipp tpp ixx cppm m mm inc usf ush hlsl hlsli glsl cs as rs";
 pub(crate) const SKIP_DIRS: &[&str] = &[
     "Binaries",
     "Intermediate",
@@ -41,6 +39,12 @@ pub struct Config {
 }
 
 impl Config {
+    pub const DEFAULT_EXTENSIONS: &'static [&'static str] = &[
+        "as", "c", "cc", "cpp", "cppm", "cs", "cxx", "glsl", "h", "hh", "hlsl", "hlsli", "hpp",
+        "hxx", "inc", "ini", "inl", "ipp", "ixx", "m", "mm", "rs", "tpp", "uplugin", "uproject",
+        "usf", "ush",
+    ];
+
     /// Every root is canonicalized once. A file belongs to exactly one root.
     pub fn new(mut projects: Vec<PathBuf>, engines: Vec<PathBuf>) -> Result<Self> {
         if projects.is_empty() && engines.is_empty() {
@@ -74,7 +78,10 @@ impl Config {
         }
         Ok(Self {
             roots,
-            extensions: EXTENSIONS.split_whitespace().map(str::to_owned).collect(),
+            extensions: Self::DEFAULT_EXTENSIONS
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
             excludes: GlobSet::empty(),
             relative_excludes: Vec::new(),
             max_file_bytes: 32 << 20,
@@ -89,17 +96,22 @@ impl Config {
         &self.roots
     }
 
+    /// Validate a suffix even when the desktop panel has no roots to index yet.
+    pub fn normalize_extension(s: &str) -> Result<String> {
+        let ext = s.trim().trim_start_matches('.').to_ascii_lowercase();
+        ensure!(
+            !ext.is_empty() && !ext.contains(['/', '\\', '.', '*', '?']),
+            "expected a file extension, got {s:?}"
+        );
+        Ok(ext)
+    }
+
     pub fn extensions(mut self, extensions: &[String]) -> Result<Self> {
         if !extensions.is_empty() {
-            self.extensions.clear();
-            for s in extensions {
-                let ext = s.trim().trim_start_matches('.').to_ascii_lowercase();
-                ensure!(
-                    !ext.is_empty() && !ext.contains(['/', '\\', '.', '*', '?']),
-                    "expected a file extension, got {s:?}"
-                );
-                self.extensions.insert(ext);
-            }
+            self.extensions = extensions
+                .iter()
+                .map(|s| Self::normalize_extension(s))
+                .collect::<Result<_>>()?;
         }
         Ok(self)
     }
