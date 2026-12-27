@@ -37,6 +37,11 @@ fn definitions(roots: &[Root]) -> Value {
     } else {
         ""
     };
+    let max_response_bytes = json!({
+        "type":"integer", "enum":search::ResponseBudget::OPTIONS,
+        "default":search::ResponseBudget::DEFAULT.bytes(),
+        "description":"Maximum bytes for the entire response page, including JSON-RPC framing and newline. Keep the same value when paging."
+    });
     let search = json!({
         "name": SEARCH,
         "description": format!("Search source lines, including comments and strings. Supply exactly one of query or queries (literal OR). For C++ definitions, search ClassName::FunctionName without the trailing '(' as it may be on the next line. Inspect contextLines or read_source to confirm.{guard_hint} For UE RPCs with wholeWord, include Foo, Foo_Implementation and, for WithValidation, Foo_Validate in queries. Results use 1-based lines and UTF-8 byte columns grouped by root and path. Check coverage for skipped or lossy files. If updating, retry after edits settle. If hasMore, repeat unchanged arguments plus cursor=nextCursor. No regex or semantic resolution."),
@@ -60,7 +65,8 @@ fn definitions(roots: &[Root]) -> Value {
                 "filePattern":{"type":"string","maxLength":search::MAX_PATH,
                     "description":"Root-relative path glob, e.g. Source/**/*.cpp or *GameFramework/*.h."},
                 "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
-                    "description":"Maximum matching lines per page. A 4 KiB response budget also applies."},
+                    "description":"Maximum matching lines per page. The page may fill earlier due to maxResponseBytes."},
+                "maxResponseBytes":max_response_bytes,
                 "perFile":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,
                     "description":"Hits per file per round. A page can span rounds. Defaults to 2, or limit for a single file."},
                 "contextLines":{"type":"integer","minimum":0,"maximum":search::MAX_CONTEXT,"default":0,
@@ -70,11 +76,6 @@ fn definitions(roots: &[Root]) -> Value {
                 "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR,"description":"Opaque continuation for the same query and index generation."}
             }
         }
-    });
-    let max_response_bytes = json!({
-        "type":"integer", "enum":search::ResponseBudget::OPTIONS,
-        "default":search::ResponseBudget::DEFAULT.bytes(),
-        "description":"Maximum bytes for the entire response page, including JSON-RPC framing and newline. Keep the same value when paging."
     });
     let read = json!({
         "name": READ,

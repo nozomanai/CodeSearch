@@ -16,8 +16,7 @@ use extensions::FileExtension;
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
-pub(crate) use page::ResponseBudget;
-pub use page::{Block, BlockHit, FileHits, Line, Page, ScopeStatus};
+pub use page::{Block, BlockHit, FileHits, Line, Page, ResponseBudget, ScopeStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -69,6 +68,9 @@ pub struct SearchRequest {
     pub file_pattern: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Complete MCP response size including framing. Defaults to 4096 bytes.
+    #[serde(default, skip_serializing_if = "ResponseBudget::is_default")]
+    pub max_response_bytes: ResponseBudget,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_file: Option<usize>,
     #[serde(default)]
@@ -97,6 +99,7 @@ impl SearchRequest {
             file: None,
             file_pattern: None,
             limit: DEFAULT_LIMIT,
+            max_response_bytes: ResponseBudget::DEFAULT,
             per_file: None,
             context_lines: 0,
             format: SearchFormat::default(),
@@ -364,6 +367,7 @@ struct Scan<'a> {
     filters: Vec<Filter>,
     matcher: Matcher,
     per_file: usize,
+    response_budget: ResponseBudget,
 }
 
 enum RoundEnd {
@@ -385,6 +389,7 @@ impl Scan<'_> {
             scope: Scope::new(snapshot, config, request, budget)?,
             filters: request.terms().iter().map(|q| Filter::new(q)).collect(),
             matcher: Matcher::new(request),
+            response_budget: request.max_response_bytes,
             per_file: request.per_file.unwrap_or(if request.file.is_some() {
                 request.limit
             } else {
@@ -480,7 +485,7 @@ impl Scan<'_> {
                         id,
                         lines,
                         hit,
-                        extension: FileExtension::for_path(&doc.key.path),
+                        extension: FileExtension::for_path(&doc.key.path, self.response_budget),
                     },
                     within,
                 )

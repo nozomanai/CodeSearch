@@ -652,9 +652,17 @@ fn result_pages_are_lossless_under_limits_context_and_escaping() {
         write(dir.path(), &name, body);
     }
     let svc = start(Config::new(vec![dir.path().into()], vec![]).unwrap());
-    for (limit, per_file, context) in [(1, 1, 0), (4, 3, 0), (12, 2, 2), (50, 50, 3)] {
+    for (limit, per_file, context, bytes) in [
+        (1, 1, 0, 4096),
+        (4, 3, 0, 4096),
+        (12, 2, 2, 4096),
+        (50, 50, 3, 4096),
+        (50, 50, 3, 8192),
+        (50, 50, 3, 16384),
+    ] {
         let mut q = SearchRequest::new("LongMatch");
         q.limit = limit;
+        q.max_response_bytes = bytes.try_into().unwrap();
         q.per_file = Some(per_file);
         q.context_lines = context;
         let mut observed = BTreeSet::new();
@@ -662,7 +670,7 @@ fn result_pages_are_lossless_under_limits_context_and_escaping() {
             let page = svc.search(q.clone()).unwrap();
             assert!(page.returned_matches > 0 && page.returned_matches <= limit);
             let encoded = serde_json::to_vec(&serde_json::to_string(&page).unwrap()).unwrap();
-            assert!(encoded.len() <= 3500);
+            assert!(encoded.len() <= bytes - 596);
             for file in &page.files {
                 assert!(file.blocks.is_empty());
                 for line in &file.matches {

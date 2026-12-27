@@ -13,12 +13,10 @@ pub(super) fn supports(path: &str) -> bool {
 }
 
 const WINDOW: usize = 64 * 1024;
-// Even one digit and a comma per entry would exhaust the entire text budget.
-// Keep this many to force normal page overflow, then count deeper levels only.
-const MAX_LINES: usize = ResponseBudget::DEFAULT.text_bytes() / 2;
 
 #[derive(Default)]
 pub(in crate::search) struct Guards {
+    response_budget: ResponseBudget,
     offset: usize,
     line: usize,
     mode: Mode,
@@ -60,10 +58,20 @@ enum Prefix {
 }
 
 impl Guards {
+    pub(super) fn new(response_budget: ResponseBudget) -> Self {
+        Self {
+            response_budget,
+            ..Self::default()
+        }
+    }
+
     fn directive(&mut self, line: usize, name: &[u8]) {
+        // Even one digit and a comma per entry exhaust this page's text budget.
+        // Keep enough to force whole-hint omission, then count deeper levels only.
+        let max_lines = self.response_budget.text_bytes() / 2;
         match name {
             b"if" | b"ifdef" | b"ifndef" => {
-                if self.lines.len() == MAX_LINES {
+                if self.lines.len() == max_lines {
                     self.excess_depth += 1;
                 } else {
                     self.levels.push(self.lines.len());
@@ -71,7 +79,7 @@ impl Guards {
                 }
             }
             b"elif" | b"elifdef" | b"elifndef" | b"else" => {
-                if !self.levels.is_empty() && self.lines.len() < MAX_LINES {
+                if !self.levels.is_empty() && self.lines.len() < max_lines {
                     self.lines.push(line);
                 }
             }

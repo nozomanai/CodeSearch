@@ -9,7 +9,8 @@ mod source;
 pub use config::{Config, IgnoreRules, Root};
 pub use index::{IndexStats, RootStats};
 pub use search::{
-    Block, BlockHit, FileHits, Line, Page, ScopeStatus, SearchError, SearchFormat, SearchRequest,
+    Block, BlockHit, FileHits, Line, Page, ResponseBudget, ScopeStatus, SearchError, SearchFormat,
+    SearchRequest,
 };
 pub use service::{IndexReport, IndexStatus, Service};
 pub use source::Coverage;

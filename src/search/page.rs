@@ -8,9 +8,9 @@ use crate::{index::IndexStats, source::Coverage};
 use serde::{Deserialize, Serialize};
 
 /// Limit for one complete tool response, including the trailing newline.
-#[derive(Clone, Copy, Deserialize, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Hash)]
 #[serde(try_from = "usize")]
-pub(crate) struct ResponseBudget(usize);
+pub struct ResponseBudget(usize);
 
 impl ResponseBudget {
     pub const OPTIONS: [usize; 3] = [4096, 8192, 16384];
@@ -18,6 +18,10 @@ impl ResponseBudget {
 
     pub fn bytes(self) -> usize {
         self.0
+    }
+
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
     }
 
     pub(super) const fn text_bytes(self) -> usize {
@@ -44,7 +48,6 @@ impl TryFrom<usize> for ResponseBudget {
     }
 }
 
-const TEXT_BUDGET: usize = ResponseBudget::DEFAULT.text_bytes();
 pub(super) const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
@@ -130,6 +133,7 @@ pub struct Line {
 pub(super) struct PageBuilder {
     page: Page,
     used: usize,
+    text_budget: usize,
     limit: usize,
     context: usize,
     format: SearchFormat,
@@ -256,6 +260,7 @@ impl PageBuilder {
         };
         Self {
             used: wire_bytes(&page) + BOOKMARK_RESERVE,
+            text_budget: request.max_response_bytes.text_bytes(),
             page,
             limit: request.limit,
             context: request.context_lines,
@@ -320,7 +325,7 @@ impl PageBuilder {
                 SearchFormat::Blocks => file.blocks.push(Block::with_hit(None, &line, order)),
             }
             let size = self.used + wire_bytes(&file);
-            if size > TEXT_BUDGET {
+            if size > self.text_budget {
                 return false;
             }
             files.push(file);
@@ -331,7 +336,7 @@ impl PageBuilder {
         match self.format {
             SearchFormat::Matches => {
                 let size = self.used + wire_bytes(&line);
-                if size > TEXT_BUDGET {
+                if size > self.text_budget {
                     return false;
                 }
                 file.matches.push(line);
@@ -344,7 +349,7 @@ impl PageBuilder {
                 let previous = file.blocks.last().filter(|b| b.end_line + 1 >= start);
                 let block = Block::with_hit(previous, &line, order);
                 let size = self.used - previous.map_or(0, wire_bytes) + wire_bytes(&block);
-                if size > TEXT_BUDGET {
+                if size > self.text_budget {
                     return false;
                 }
                 if previous.is_some() {
@@ -360,7 +365,7 @@ impl PageBuilder {
     pub fn finish(mut self, next: Option<String>) -> Page {
         self.page.has_more = next.is_some();
         self.page.next_cursor = next;
-        debug_assert!(wire_bytes(&self.page) <= TEXT_BUDGET);
+        debug_assert!(wire_bytes(&self.page) <= self.text_budget);
         self.page
     }
 }

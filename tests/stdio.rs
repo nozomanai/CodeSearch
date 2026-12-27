@@ -93,7 +93,9 @@ impl Client {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":name,"arguments":args}}));
         let limit = match (name, args["maxResponseBytes"].as_u64()) {
-            ("read_source" | "read_ranges", Some(n @ (8192 | 16384))) => n as usize,
+            ("search_source" | "read_source" | "read_ranges", Some(n @ (8192 | 16384))) => {
+                n as usize
+            }
             _ => 4096,
         };
         let reply = self.read_with_limit(limit);
@@ -192,7 +194,11 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         format!("#if FIRST\noriginal\n#endif\n{}", "a\n".repeat(1998)),
     )
     .unwrap();
-    fs::write(dir.path().join("Source.h"), "").unwrap();
+    fs::write(
+        dir.path().join("Source.h"),
+        format!("needle {}\n", "字".repeat(63)).repeat(60),
+    )
+    .unwrap();
     let name = format!("test-{}", std::process::id());
     let exe = env!("CARGO_BIN_EXE_codesearch");
     let mut host_cmd = Command::new(exe);
@@ -228,6 +234,17 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     #[cfg(feature = "cpp-guards")]
     assert_eq!(original["files"][0]["matches"][0]["guardLines"], json!([1]));
     assert_eq!(content(&b.read())["returnedMatches"], 0);
+    // Both the bridge and the index owner parse the request. Exercise actual
+    // frames larger than the preceding tier through the named pipe.
+    for bytes in [8192, 16384] {
+        let args = json!({"query":"needle","file":"Source.h","limit":50,"maxResponseBytes":bytes});
+        let reply = a.call(json!(bytes), args);
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(serde_json::to_vec(&reply).unwrap().len() > bytes / 2);
+        let page = content(&reply);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["files"][0]["matches"][0]["line"], 1);
+    }
     let mut read = json!({"root":original["files"][0]["root"],"file":"Source.cpp",
                           "startLine":1,"endLine":2001});
     let first = content(&a.tool(json!(11), "read_source", read.clone()));
@@ -457,7 +474,10 @@ fn handshake_list_query_paginate_and_close() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         let properties = &tool["inputSchema"]["properties"];
-        if !matches!(tool["name"].as_str(), Some("read_source" | "read_ranges")) {
+        if !matches!(
+            tool["name"].as_str(),
+            Some("search_source" | "read_source" | "read_ranges")
+        ) {
             assert!(properties.get("maxResponseBytes").is_none());
         } else {
             let bytes = &properties["maxResponseBytes"];
@@ -559,18 +579,20 @@ fn guard_chains_page_whole_then_yield_to_the_hit_under_the_modern_frame_limit() 
     cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
     let mut client = Client::spawn(cmd, Some(dir));
     let chain = json!((1..=502).collect::<Vec<_>>());
-    for format in ["matches", "blocks"] {
-        for context in [0, 3] {
+    let deep_chain = json!(std::iter::once(1).chain(512..=2511).collect::<Vec<_>>());
+    for (format, context) in [("matches", 0), ("matches", 3), ("blocks", 0), ("blocks", 3)] {
+        for bytes in [4096, 8192, 16384] {
             let mut request = json!({"jsonrpc":"2.0","id":"x".repeat(190),"method":"tools/call",
                 "params":{"name":"search_source",
-                    "arguments":{"queries":["hit","hit"],"format":format,"limit":50,"contextLines":context},
+                    "arguments":{"queries":["hit","hit"],"format":format,"limit":50,
+                                 "contextLines":context,"maxResponseBytes":bytes},
                     "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                              "io.modelcontextprotocol/clientCapabilities":{}}}});
             let mut lines = Vec::new();
             let mut pages = 0;
             loop {
                 client.write(&request);
-                let reply = client.read(); // checks the whole frame, including LF
+                let reply = client.read_with_limit(bytes); // checks the whole frame, including LF
                 assert_eq!(reply["result"]["isError"], false);
                 let page = content(&reply);
                 let file = &page["files"][0];
@@ -592,10 +614,13 @@ fn guard_chains_page_whole_then_yield_to_the_hit_under_the_modern_frame_limit() 
                     lines.push(hit["line"].as_u64().unwrap());
                     match lines.len() {
                         1 | 2 => {
-                            assert_eq!(pages, lines.len());
                             assert_eq!(hit["guardLines"], chain);
-                            assert!(hit.get("before").is_none() && hit.get("after").is_none());
+                            if bytes == 4096 {
+                                assert_eq!(pages, lines.len());
+                                assert!(hit.get("before").is_none() && hit.get("after").is_none());
+                            }
                         }
+                        3 if bytes == 16384 => assert_eq!(hit["guardLines"], deep_chain),
                         3 | 5 => assert!(hit.get("guardLines").is_none()),
                         4 => assert_eq!(hit["guardLines"], json!([1])),
                         _ => panic!("duplicate hit"),
@@ -607,7 +632,9 @@ fn guard_chains_page_whole_then_yield_to_the_hit_under_the_modern_frame_limit() 
                 request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
             }
             assert_eq!(lines, [506, 507, 2512, 4513, 4515]);
-            assert!(pages >= 3);
+            if bytes == 4096 {
+                assert!(pages >= 3);
+            }
         }
     }
     client.close();
@@ -1199,8 +1226,15 @@ fn errors_and_oversized_frames_do_not_break_next_call() {
 #[test]
 fn long_lines_and_context_fit_the_wire_limit_without_losing_matches() {
     let mut client = Client::new();
-    let mut args =
-        json!({"query":"Quoted","file":"角色.h","limit":50,"perFile":50,"contextLines":3});
+    for bytes in [4096, 8192, 16384] {
+        check_long_lines(&mut client, bytes);
+    }
+    client.close();
+}
+
+fn check_long_lines(client: &mut Client, bytes: usize) {
+    let mut args = json!({"query":"Quoted","file":"角色.h","limit":50,"perFile":50,
+                          "contextLines":3,"maxResponseBytes":bytes});
     let mut collected = HashSet::new();
     loop {
         let response = client.call(json!("a".repeat(180)), args.clone());
@@ -1219,13 +1253,13 @@ fn long_lines_and_context_fit_the_wire_limit_without_losing_matches() {
     assert_eq!(collected.len(), 120);
     let mut request = json!({"jsonrpc":"2.0","id":"a".repeat(190),"method":"tools/call",
         "params":{"name":"search_source","arguments":{"query":"Quoted","limit":50,
-                "perFile":1,"contextLines":3,"format":"blocks"},
+                "perFile":1,"contextLines":3,"format":"blocks","maxResponseBytes":bytes},
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}}}});
     let mut next_line = 1;
     loop {
         client.write(&request);
-        let page = content(&client.read());
+        let page = content(&client.read_with_limit(bytes));
         let count = page["returnedMatches"].as_u64().unwrap();
         assert!(count > 0);
         let mut order = 0;
@@ -1248,7 +1282,6 @@ fn long_lines_and_context_fit_the_wire_limit_without_losing_matches() {
         request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
     }
     assert_eq!(next_line, 121);
-    client.close();
 }
 
 #[test]
@@ -1342,7 +1375,27 @@ fn reads_exact_snapshot_ranges_without_changing_the_index_or_reopening_files() {
 }
 
 #[test]
-fn read_budgets_are_validated_and_bound_to_both_cursors() {
+fn search_pages_grow_with_the_byte_budget_but_keep_the_default_hit_limit() {
+    let mut client = Client::new();
+    for format in ["matches", "blocks"] {
+        let mut args = json!({"query":"Quoted","file":"角色.h","format":format,"limit":50});
+        let mut previous = 0;
+        for bytes in [4096, 8192, 16384] {
+            args["maxResponseBytes"] = json!(bytes);
+            let page = content(&client.call(json!(1), args.clone()));
+            let count = page["returnedMatches"].as_u64().unwrap();
+            assert!(count > previous && count <= 50);
+            assert_eq!(page["hasMore"], true);
+            previous = count;
+        }
+        args.as_object_mut().unwrap().remove("limit");
+        assert_eq!(content(&client.call(json!(2), args))["returnedMatches"], 10);
+    }
+    client.close();
+}
+
+#[test]
+fn response_budgets_are_validated_and_bound_to_search_and_read_cursors() {
     let mut client = Client::new();
     let root =
         content(&client.call(json!(1), json!({"query":"Quoted"})))["files"][0]["root"].clone();
@@ -1350,10 +1403,17 @@ fn read_budgets_are_validated_and_bound_to_both_cursors() {
     let mut single = range.clone();
     single["root"] = root.clone();
     let batch = json!({"root":root,"ranges":[range]});
-    for (name, args) in [("read_source", single), ("read_ranges", batch)] {
-        for invalid in json!([null, -1, 0, 4095, 8192.5, 12288, 32768, "8192"])
-            .as_array()
-            .unwrap()
+    let search = json!({"query":"Quoted","limit":50});
+    for (name, args) in [
+        ("search_source", search),
+        ("read_source", single),
+        ("read_ranges", batch),
+    ] {
+        for invalid in json!([
+            null, true, -1, 0, 4095, 8192.0, 8192.5, 12288, 32768, "8192"
+        ])
+        .as_array()
+        .unwrap()
         {
             let mut bad = args.clone();
             bad["maxResponseBytes"] = invalid.clone();
@@ -1391,8 +1451,6 @@ fn read_budgets_are_validated_and_bound_to_both_cursors() {
             "invalid_cursor"
         );
     }
-    let reply = client.call(json!(9), json!({"query":"Quoted","maxResponseBytes":8192}));
-    assert_eq!(content(&reply)["error"], "invalid_arguments");
     client.close();
 }
 

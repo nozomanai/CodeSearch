@@ -39,10 +39,19 @@ fn pages_preserve_the_round_robin_sequence_in_both_formats() {
         // Independent ordering by (round, path, line), ignoring page boundaries.
         let mut expected: Vec<_> = reference.keys().cloned().collect();
         expected.sort_by_key(|(path, line)| ((line - 5) / quota, path.clone(), *line));
-        for (limit, context) in [(1, 0), (4, 1), (9, 0), (19, 2), (50, 3)] {
+        for (limit, context, bytes) in [
+            (1, 0, 4096),
+            (4, 1, 4096),
+            (9, 0, 4096),
+            (19, 2, 4096),
+            (50, 3, 4096),
+            (50, 3, 8192),
+            (50, 3, 16384),
+        ] {
             for format in [SearchFormat::Matches, SearchFormat::Blocks] {
                 let mut q = request.clone();
                 q.limit = limit;
+                q.max_response_bytes = bytes.try_into().unwrap();
                 q.per_file = Some(quota);
                 q.context_lines = context;
                 q.format = format;

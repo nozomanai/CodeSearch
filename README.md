@@ -155,11 +155,14 @@ args = ["connect", "desktop"]
 | `wholeWord` | 默认 `false`。设为 `true` 要求匹配两侧都不是 `[a-zA-Z0-9_]`，可排除 `TickComponent` 中的 `Tick` |
 | `root` | 默认全部。根目录末级名称，同名追加 `-2` 等，具体可查 `tools/list` |
 | `file` / `filePattern` | 二选一。根目录下的精确相对路径或 glob，路径兼容两种斜杠，忽略 ASCII 大小写，`*` 可跨目录 |
-| `limit` | 每页最多 1–50 行，默认 10 行。完整工具响应另有限额 4 KiB |
+| `limit` | 每页最多 1–50 条命中，默认 10 条。达到字节预算时会提前分页 |
+| `maxResponseBytes` | 每页完整响应的字节上限，含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments` |
 | `perFile` | 每个文件每轮 1–50 行，默认 2 行，指定 `file` 时默认等于 `limit` |
 | `contextLines` | 前后各带 0–3 行，默认 0。长行围绕命中裁剪，预算不足时可省略邻行 |
 | `format` | 默认 `"matches"`，按命中返回邻行。设为 `"blocks"` 合并同页同文件内相邻或重叠的片段 |
 | `cursor` | 翻页时填入上次的 `nextCursor`，其余参数保持一致 |
+
+需要取完大量命中时，可同时提高条数和字节上限，例如 `{"query":"CustomDepth","limit":50,"maxResponseBytes":8192}`。命中密集且需要上下文时，可配合 `"format":"blocks"` 使用 16 KiB。单独提高字节上限仍默认每页最多 10 条。省略 `maxResponseBytes` 与显式传入 `4096` 等效。用原游标切换预算会返回 `invalid_cursor`，请去掉游标重新搜索。
 
 命中按项目、项目插件、引擎、第三方的优先级排列，同一层按根目录配置顺序和相对路径排序。每个匹配行只返回第一个合格位置。每轮从各文件取至多 `perFile` 条，一页可容纳多轮。比如两个文件 A、B 各有 3 条命中，`perFile=2` 时先取 A1、A2、B1、B2，再取 A3、B3。条数、字节或时间预算都可能使本页提前结束。默认格式按顺序分组，同一文件可能在 `files` 中出现多次。
 
@@ -312,7 +315,7 @@ C++ 搜索扩展会在 `files[].matches[]` 和 `files[].blocks[].hits[]` 的每�
 - 优先匹配搜索返回的原始路径，两种斜杠均可。没有完全匹配时忽略 ASCII 大小写重试，多个候选返回 `ambiguous`。`not_in_index` 表示当前快照没有该文档。读取不会访问磁盘或改变收录范围。
 - 可选的 `expectedGeneration` 保护同一服务实例内的连续操作。代次已变返回 `stale_generation`，应重新搜索。重启服务或切换索引后也应重新搜索，代次编号可能重复。
 - 返回的 `startLine` 和 `endLine` 为本页实际范围。`text` 保留原有换行并将 CRLF 转为 LF。`eof` 表示到达文件末尾，`hasMore` 表示请求区间尚未读完。续读时原参数不变，另加 `cursor` 为上页的 `nextCursor`，将各页 `text` 直接拼接。
-- 可选的 `maxResponseBytes` 限制每页完整响应的字节数，包含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments`。续页时更改预算会返回 `invalid_cursor`。搜索仍固定为 4 KiB。
+- 可选的 `maxResponseBytes` 限制每页完整响应的字节数，包含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments`。续页时更改预算会返回 `invalid_cursor`。
 - 优先按完整行分页，超长单行按 UTF-8 字符边界拆分。该行的各片段均标 `partialLine: true`，`startByte` 与 `endByte` 是行内从 0 开始、左闭右开的 UTF-8 字节区间，不计换行。
 
 ## 批量读取多个区间

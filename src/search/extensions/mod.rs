@@ -1,6 +1,6 @@
 //! Per-file search extensions. Select once, after the first new hit. State
 //! travels with the file across rounds and never survives the request.
-use super::{Budget, SearchError, lines::Hit};
+use super::{Budget, ResponseBudget, SearchError, lines::Hit};
 
 #[cfg(feature = "cpp-guards")]
 mod cpp;
@@ -12,10 +12,10 @@ pub(super) enum FileExtension {
 }
 
 impl FileExtension {
-    pub fn for_path(_path: &str) -> Self {
+    pub fn for_path(_path: &str, _response_budget: ResponseBudget) -> Self {
         #[cfg(feature = "cpp-guards")]
         if cpp::supports(_path) {
-            return Self::Cpp(cpp::Guards::default());
+            return Self::Cpp(cpp::Guards::new(_response_budget));
         }
         Self::None
     }

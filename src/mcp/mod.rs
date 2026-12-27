@@ -108,11 +108,10 @@ impl<W: Write> Connection<W> {
             request,
         } = job.call;
         let budget = match &request {
-            Request::Search(_) | Request::IndexInfo(_) | Request::ListFiles(_) => {
-                ResponseBudget::DEFAULT
-            }
+            Request::Search(query) => query.max_response_bytes,
             Request::Read(query) => query.max_response_bytes,
             Request::ReadRanges(query) => query.max_response_bytes,
+            Request::IndexInfo(_) | Request::ListFiles(_) => ResponseBudget::DEFAULT,
         };
         let result = service
             .ok_or(SearchError::Inactive)
