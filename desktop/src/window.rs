@@ -1,6 +1,7 @@
 mod actions;
 mod buttons;
 mod edits;
+mod rich_text;
 #[cfg(test)]
 mod tests;
 

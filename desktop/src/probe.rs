@@ -1,9 +1,11 @@
 //! Manual tests use the same named pipe, JSON-RPC dispatcher and index as MCP clients.
+mod highlight;
+pub mod results;
+
 use anyhow::{Context, Result};
-use codesearch::{Page, ScopeStatus, SearchFormat, SearchRequest, mcp::shared::LocalHost};
+use codesearch::{Page, SearchFormat, SearchRequest, mcp::shared::LocalHost};
 use serde_json::{Value, json};
 use std::{
-    fmt::Write,
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
@@ -277,6 +279,7 @@ pub struct Report {
     pub elapsed: Option<Duration>,
     pub next: Option<String>,
     pub generation: Option<u64>,
+    pub layout: Option<Arc<results::Layout>>,
     body: String,
     request: String,
     response: String,
@@ -284,20 +287,6 @@ pub struct Report {
 
 fn pretty(value: &Value) -> String {
     format!("{value:#}").replace('\n', "\r\n")
-}
-
-fn write_hit(
-    body: &mut String,
-    line: usize,
-    column: usize,
-    ids: &[usize],
-    text: &str,
-) -> std::fmt::Result {
-    write!(body, "› {line:>6}:{column:<3}")?;
-    if !ids.is_empty() {
-        write!(body, " {ids:?}")?;
-    }
-    writeln!(body, " │ {text}\r")
 }
 
 impl Report {
@@ -321,9 +310,8 @@ impl Report {
         let elapsed = start.elapsed();
         let mut report = match response {
             Ok(reply) => {
-                let mut report =
-                    Self::decode(request["method"].as_str().unwrap_or_default(), &reply)
-                        .unwrap_or_else(|e| Self::error("响应解析失败", format!("{e:#}")));
+                let mut report = Self::decode(&request, &reply)
+                    .unwrap_or_else(|e| Self::error("响应解析失败", format!("{e:#}")));
                 report.response = pretty(&reply);
                 report
             }
@@ -334,11 +322,12 @@ impl Report {
         report
     }
 
-    fn decode(method: &str, reply: &Value) -> Result<Self> {
+    fn decode(request: &Value, reply: &Value) -> Result<Self> {
         if let Some(error) = reply.get("error") {
             return Ok(Self::error("JSON-RPC 错误", pretty(error)));
         }
         let result = reply.get("result").context("缺少 result")?;
+        let method = request["method"].as_str().unwrap_or_default();
         if method != "tools/call" {
             return Ok(Self {
                 title: format!("{method} 成功"),
@@ -362,84 +351,8 @@ impl Report {
             return Ok(Self::error(title, pretty(&error)));
         }
         let page: Page = serde_json::from_str(text)?;
-        let mut body = String::new();
-        if page.updating {
-            writeln!(body, "索引正在更新，结果可能尚未包含最近的改动。\r")?;
-        }
-        if let Some(c) = page.coverage {
-            writeln!(
-                body,
-                "无法读取 {}  ·  超出限制 {}  ·  二进制 {}  ·  有损解码 {}\r",
-                c.unreadable, c.too_large, c.binary, c.lossy
-            )?;
-        }
-        match page.scope_status {
-            Some(ScopeStatus::NotInIndex) => {
-                body.push_str("当前索引未收录该路径。请检查根目录、相对路径和收录规则。");
-            }
-            Some(ScopeStatus::Ambiguous) => {
-                body.push_str(
-                    "该路径对应多个已收录文件，搜索范围包含这些文件。可指定根目录缩小范围。",
-                );
-                if page.returned_matches == 0 {
-                    body.push_str("\r\n这些文件中没有匹配行。");
-                }
-            }
-            Some(ScopeStatus::Indexed) if page.returned_matches == 0 => {
-                body.push_str("该文件已收录，但没有匹配行。可检查大小写和整词匹配设置。");
-            }
-            None if page.returned_matches == 0 => {
-                body.push_str("当前索引中没有匹配行。可检查大小写、整词匹配和路径范围。");
-            }
-            _ => {}
-        }
-        let mut paths = std::collections::HashSet::new();
-        for file in &page.files {
-            paths.insert((&file.root, &file.path));
-            if !body.is_empty() {
-                body.push_str("\r\n");
-            }
-            writeln!(body, "{}/{}\r", file.root, file.path)?;
-            for block in &file.blocks {
-                let mut hits = block.hits.iter().peekable();
-                for (i, text) in block.text.split('\n').enumerate() {
-                    let line = block.start_line + i;
-                    if let Some(hit) = hits.next_if(|hit| hit.line == line) {
-                        write_hit(&mut body, line, hit.column, &hit.query_ids, text)?;
-                    } else {
-                        writeln!(body, "  {line:>6}     │ {text}\r")?;
-                    }
-                }
-                body.push_str("\r\n");
-            }
-            for hit in &file.matches {
-                for (i, text) in hit.before.iter().enumerate() {
-                    writeln!(
-                        body,
-                        "  {:>6}     │ {text}\r",
-                        hit.line - hit.before.len() + i
-                    )?;
-                }
-                write_hit(&mut body, hit.line, hit.column, &hit.query_ids, &hit.text)?;
-                for (i, text) in hit.after.iter().enumerate() {
-                    writeln!(body, "  {:>6}     │ {text}\r", hit.line + i + 1)?;
-                }
-                if !hit.before.is_empty() || !hit.after.is_empty() {
-                    body.push_str("\r\n");
-                }
-            }
-        }
-        Ok(Self {
-            title: format!(
-                "本页 {} 处匹配  ·  {} 个文件",
-                page.returned_matches,
-                paths.len()
-            ),
-            body,
-            next: page.next_cursor,
-            generation: Some(page.generation),
-            ..Default::default()
-        })
+        let args = serde_json::from_value(request["params"]["arguments"].clone())?;
+        Ok(results::report(page, &args))
     }
 }
 

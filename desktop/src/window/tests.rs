@@ -4,6 +4,7 @@ use std::{
     fs, thread,
     time::{Duration, Instant},
 };
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, RichEdit::*};
 
 // Drive real child controls in an invisible test window. Never touch the user's
 // single-instance mutex, desktop pipe, tray icon or saved panel configuration.
@@ -122,7 +123,43 @@ fn search_fields_paging_json_and_index_settings() -> Result<()> {
     wait();
     let targets = draw(760, 540, 1.)?;
     let output = control(&targets, Action::Edit(Field::Output));
-    assert!(edits::text(output).contains("1:6"));
+    let result = edits::text(output).replace("\r\n", "\r");
+    assert!(result.contains("1:6"));
+    assert_eq!(
+        result,
+        access(|a| a.view.probe.text().replace("\r\n", "\r")).unwrap()
+    );
+    let keyword = result[..result.find("Tick").unwrap()]
+        .encode_utf16()
+        .count();
+    // SAFETY: inspect the selection in the live, read-only native control.
+    unsafe {
+        SendMessageW(
+            output,
+            EM_SETSEL,
+            Some(WPARAM(keyword)),
+            Some(LPARAM(keyword as isize + 4)),
+        );
+        if rich_text::available() {
+            let mut format = CHARFORMAT2W::default();
+            format.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            SendMessageW(
+                output,
+                EM_GETCHARFORMAT,
+                Some(WPARAM(SCF_SELECTION as usize)),
+                Some(LPARAM(&raw mut format as isize)),
+            );
+            assert!(format.Base.dwEffects.contains(CFE_BOLD));
+            assert!(!format.Base.dwEffects.contains(CFE_AUTOBACKCOLOR));
+        }
+    }
+    let targets = draw(1050, 690, 1.)?;
+    assert_eq!(output, control(&targets, Action::Edit(Field::Output)));
+    let targets = draw(1575, 1035, 1.5)?;
+    assert_eq!(output, control(&targets, Action::Edit(Field::Output)));
+    // SAFETY: the selection fits in the two 16-bit halves of the result.
+    let selected = unsafe { SendMessageW(output, EM_GETSEL, None, None) }.0 as usize;
+    assert_eq!((selected & 0xffff, selected >> 16), (keyword, keyword + 4));
     click(control(&targets, Action::Test(Call::Next)));
     wait();
     let targets = draw(1575, 1035, 1.5)?;
@@ -131,6 +168,7 @@ fn search_fields_paging_json_and_index_settings() -> Result<()> {
     for (tab, key) in [
         (Output::Request, "search_source"),
         (Output::Response, "returnedMatches"),
+        (Output::Result, "2:12"),
     ] {
         click(control(&targets, Action::Output(tab)));
         let targets = draw(1050, 690, 1.)?;

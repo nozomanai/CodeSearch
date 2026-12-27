@@ -218,6 +218,7 @@ impl Scene<'_, '_> {
         };
         let color = if report.failed { RED } else { TEAL };
         let title = report.title.clone();
+        let layout = report.layout.clone();
         let time = report
             .elapsed
             .map(|d| format!("{:.2} ms", d.as_secs_f64() * 1000.))
@@ -244,33 +245,85 @@ impl Scene<'_, '_> {
                 false,
             );
         }
-        self.c.dot(x + 5., y + 56., 3.5, color);
-        self.c.text(
-            rect(x + 16., y + 37., w - 16., 38.),
-            title,
-            Ui(13),
-            color,
-            Left,
-        );
-        self.c.fill(rect(x, y + 74., w, 1.), 0., LINE);
-        let body = rect(x, y + 86., w, bottom - y - 144.);
+        if let Some(stats) = &layout {
+            self.c.icon(Icon::Search, x + 1., y + 48., 16., BLUE);
+            self.c.text(
+                rect(x + 24., y + 35., 100., 42.),
+                format!("本页匹配 {} 行", stats.matches),
+                Bold(13),
+                INK,
+                Left,
+            );
+            self.c.fill(rect(x + 125., y + 49., 1., 14.), 0., BORDER);
+            self.c.icon(Icon::Files, x + 140., y + 48., 16., GRAY);
+            self.c.text(
+                rect(x + 162., y + 35., 88., 42.),
+                format!("{} 个文件", stats.files),
+                Ui(13),
+                TEXT,
+                Left,
+            );
+            self.c.text(
+                rect(x + w - 120., y + 35., 120., 42.),
+                &time,
+                Ui(13),
+                GRAY,
+                Right,
+            );
+        } else {
+            self.c.dot(x + 5., y + 56., 3.5, color);
+            self.c.text(
+                rect(x + 16., y + 37., w - 16., 38.),
+                title,
+                Ui(13),
+                color,
+                Left,
+            );
+        }
+        self.c.fill(rect(x, y + 77., w, 1.), 0., LINE);
+        let mut body = rect(x, y + 88., w, bottom - y - 146.);
+        let format = layout.filter(|_| self.v.probe.output == Output::Result);
+        if format
+            .as_ref()
+            .is_some_and(|layout| layout.show_empty_icon())
+        {
+            let cx = x + w / 2.;
+            let cy = body.y + body.h / 2. - 35.;
+            self.c.dot(cx, cy, 27., SKY);
+            self.c.icon(Icon::Search, cx - 13., cy - 13., 26., BLUE);
+            body.h = body.h / 2. - 10.;
+            body.y = cy + 45.;
+        }
         if text.is_empty() {
             self.c
                 .text(body, "本次测试没有对应的 JSON。", Ui(13), GRAY, Center);
         } else {
-            self.target(Action::Edit(Field::Output), body, text);
+            self.targets.push(Target {
+                action: Action::Edit(Field::Output),
+                area: body,
+                label: text,
+                layout: format,
+            });
         }
         self.c.fill(rect(x, bottom - 48., w, 1.), 0., LINE);
-        let info = generation
-            .map(|g| format!("{time}   ·   索引 v{g}"))
-            .unwrap_or(time);
-        self.c.text(
-            rect(x, bottom - 48., w - 140., 48.),
-            info,
-            Ui(12),
-            GRAY,
-            Left,
-        );
+        if let Some(g) = generation {
+            self.c.icon(Icon::Layers, x + 1., bottom - 32., 16., GRAY);
+            self.c.text(
+                rect(x + 23., bottom - 48., w - 163., 48.),
+                format!("索引 v{g}"),
+                Ui(12),
+                GRAY,
+                Left,
+            );
+        } else {
+            self.c.text(
+                rect(x, bottom - 48., w - 140., 48.),
+                time,
+                Ui(12),
+                GRAY,
+                Left,
+            );
+        }
         if generation.is_some() || page > 1 {
             self.c.text(
                 rect(x + w - 106., bottom - 48., 74., 48.),

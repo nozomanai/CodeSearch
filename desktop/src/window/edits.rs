@@ -1,7 +1,9 @@
 //! Native edits provide IME support, text selection, scrolling and clipboard shortcuts.
 use super::*;
 use crate::canvas::Font;
-use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL};
+use windows::Win32::UI::Controls::{
+    EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL, RichEdit::MSFTEDIT_CLASS,
+};
 
 pub(super) struct Fonts {
     input: HFONT,
@@ -44,7 +46,13 @@ impl Drop for Fonts {
     }
 }
 
-pub(super) fn create(parent: HWND, id: HMENU, r: RECT, field: Field, text: &str) -> Result<HWND> {
+pub(super) fn create(
+    parent: HWND,
+    id: HMENU,
+    r: RECT,
+    field: Field,
+    target: &Target,
+) -> Result<HWND> {
     let flags = if field == Field::Output {
         WS_VSCROLL
             | WINDOW_STYLE((ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32)
@@ -69,8 +77,12 @@ pub(super) fn create(parent: HWND, id: HMENU, r: RECT, field: Field, text: &str)
     unsafe {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            &HSTRING::from(text),
+            if target.layout.is_some() && rich_text::available() {
+                MSFTEDIT_CLASS
+            } else {
+                w!("EDIT")
+            },
+            &HSTRING::from(&target.label),
             WS_CHILD | WS_TABSTOP | WS_VISIBLE | flags,
             r.left,
             r.top,

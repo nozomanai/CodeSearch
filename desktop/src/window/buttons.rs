@@ -23,9 +23,11 @@ impl Buttons {
         // SAFETY: all control handles belong to the current thread. Native
         // BUTTON windows copy captions, and are owned by their parent.
         unsafe {
-            // A reused BUTTON can change its command, but cannot become an EDIT.
+            // Preserve selection and scrolling while repainting the same rich text.
             let keep = self.targets.iter().zip(&targets)
-                .take_while(|(old, new)| field(old) == field(new)).count();
+                .take_while(|(old, new)| field(old) == field(new)
+                    && old.layout == new.layout
+                    && (old.layout.is_none() || old.label == new.label)).count();
             while self.handles.len() > keep {
                 let _ = DestroyWindow(self.handles.pop().unwrap());
             }
@@ -46,7 +48,7 @@ impl Buttons {
                 } else {
                     let id = HMENU(std::ptr::without_provenance_mut(i + 1));
                     let button = if let Some(field) = field(target) {
-                        edits::create(hwnd, id, r, field, &target.label)?
+                        edits::create(hwnd, id, r, field, target)?
                     } else {
                         let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
                         CreateWindowExW(WINDOW_EX_STYLE::default(), w!("BUTTON"),
@@ -59,6 +61,9 @@ impl Buttons {
                     if (i >= keep || new_fonts.is_some())
                         && let Some(fonts) = new_fonts.as_ref().or(self.fonts.as_ref()) {
                         fonts.apply(self.handles[i], field);
+                        if let Some(layout) = &target.layout {
+                            rich_text::apply(self.handles[i], layout);
+                        }
                     }
                     if focus == Some(field) && GetFocus() != self.handles[i] {
                         let _ = SetFocus(Some(self.handles[i]));

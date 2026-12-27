@@ -4,10 +4,10 @@ use crate::{
     canvas::{Align::*, Canvas, Font::*, Rect, rect},
     icons::Icon,
     model::{self, Controller, Directory},
-    probe::{Call, Field, Output, Probe},
+    probe::{Call, Field, Output, Probe, results::Layout},
 };
 use codesearch::{IndexStatus, mcp::shared::MAX_CLIENTS};
-use std::{collections::VecDeque, time::{Duration, Instant}};
+use std::{collections::VecDeque, sync::Arc, time::{Duration, Instant}};
 
 mod details;
 mod overview;
@@ -96,6 +96,7 @@ pub struct Target {
     pub action: Action,
     pub area: Rect,
     pub label: String,
+    pub layout: Option<Arc<Layout>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -230,7 +231,7 @@ struct Scene<'a, 'b> {
 
 impl Scene<'_, '_> {
     fn target(&mut self, action: Action, area: Rect, label: impl Into<String>) -> bool {
-        self.targets.push(Target { action, area, label: label.into() });
+        self.targets.push(Target { action, area, label: label.into(), layout: None });
         self.v.hover == Some(action)
     }
 
