@@ -3,7 +3,7 @@ mod protocol;
 #[cfg(windows)]
 pub mod shared;
 
-use crate::{SearchError, Service, service::SEARCH_TIMEOUT};
+use crate::{SearchError, Service, search::ResponseBudget, service::SEARCH_TIMEOUT};
 use crossbeam_channel::{Sender, bounded};
 use protocol::{Action, Call, Request, error, failure, tool_result};
 use serde_json::Value;
@@ -19,7 +19,6 @@ use std::{
 };
 
 const MAX_FRAME: usize = 1 << 20;
-const MAX_TOOL_RESPONSE: usize = 4096;
 const QUEUE_SIZE: usize = 32;
 const WORKERS: usize = 3;
 
@@ -36,8 +35,12 @@ struct Connection<W> {
 
 impl<W: Write> Connection<W> {
     fn send(&self, message: &Value) -> io::Result<()> {
+        self.send_with_budget(message, ResponseBudget::DEFAULT)
+    }
+
+    fn send_with_budget(&self, message: &Value, budget: ResponseBudget) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(message)?;
-        if message["result"].get("content").is_some() && bytes.len() + 1 > MAX_TOOL_RESPONSE {
+        if message["result"].get("content").is_some() && bytes.len() + 1 > budget.bytes() {
             bytes = serde_json::to_vec(&error(
                 &message["id"],
                 -32603,
@@ -94,6 +97,11 @@ impl<W: Write> Connection<W> {
             modern,
             request,
         } = job.call;
+        let budget = match &request {
+            Request::Search(_) => ResponseBudget::DEFAULT,
+            Request::Read(query) => query.max_response_bytes,
+            Request::ReadRanges(query) => query.max_response_bytes,
+        };
         let result = service
             .ok_or(SearchError::Inactive)
             .and_then(|s| match request {
@@ -113,7 +121,7 @@ impl<W: Write> Connection<W> {
         };
         self.pending.lock().expect("requests lock").remove(&id);
         if !job.cancelled.load(Ordering::Relaxed) {
-            self.send(&response)?;
+            self.send_with_budget(&response, budget)?;
         }
         Ok(())
     }
@@ -194,6 +202,34 @@ mod tests {
             modern: false,
             request: Request::Search(SearchRequest::new("unknown")),
         })
+    }
+
+    #[test]
+    fn tool_response_limit_includes_the_final_newline() {
+        let conn = Connection {
+            output: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+        };
+        let reply = |n| tool_result(&json!("a".repeat(190)), true, "x".repeat(n), false);
+        let overhead = serde_json::to_vec(&reply(0)).unwrap().len() + 1;
+        for limit in ResponseBudget::OPTIONS {
+            let budget = ResponseBudget::try_from(limit).unwrap();
+            for extra in [0, 1] {
+                let message = reply(limit - overhead + extra);
+                conn.send_with_budget(&message, budget).unwrap();
+                let mut frame = conn.output.lock().unwrap();
+                assert_eq!(frame.last(), Some(&b'\n'));
+                let response: Value = serde_json::from_slice(&frame).unwrap();
+                if extra == 0 {
+                    assert_eq!(frame.len(), limit);
+                    assert_eq!(response, message);
+                } else {
+                    assert!(frame.len() < limit);
+                    assert_eq!(response["error"]["code"], -32603);
+                }
+                frame.clear();
+            }
+        }
     }
 
     #[test]

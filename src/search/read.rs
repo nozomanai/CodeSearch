@@ -2,10 +2,10 @@
 pub(crate) mod ranges;
 
 use super::{
-    Budget, SearchError,
+    Budget, ResponseBudget, SearchError,
     cursor::{self, Cursors},
     file_locations,
-    page::{BOOKMARK_RESERVE, TEXT_BUDGET, wire_bytes},
+    page::{BOOKMARK_RESERVE, wire_bytes},
     root_id, validate_path,
 };
 use crate::{
@@ -23,6 +23,8 @@ pub(crate) struct ReadRequest {
     start_line: usize,
     end_line: usize,
     expected_generation: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_response_bytes: ResponseBudget,
     cursor: Option<String>,
 }
 
@@ -266,7 +268,8 @@ pub(crate) fn run(
         has_more: false,
         next_cursor: None,
     };
-    let available = TEXT_BUDGET.saturating_sub(wire_bytes(&page) + BOOKMARK_RESERVE);
+    let text_budget = request.max_response_bytes.text_bytes();
+    let available = text_budget.saturating_sub(wire_bytes(&page) + BOOKMARK_RESERVE);
     let next = page.fragment.fill(doc, start, available, true)?;
     page.eof = next.offset == doc.text.len();
     page.has_more = !page.eof && next.line <= request.end_line;
@@ -277,7 +280,7 @@ pub(crate) fn run(
         }
         .encode(cursors, binding)
     });
-    debug_assert!(wire_bytes(&page) <= TEXT_BUDGET);
+    debug_assert!(wire_bytes(&page) <= text_budget);
     Ok(page)
 }
 
@@ -294,7 +297,9 @@ fn advance(
     let cost = |s: &str| wire_bytes(&s) - empty;
     let lf = cost("\n");
     let start = pos.offset;
-    let prefix = &source[..source.floor_char_boundary(TEXT_BUDGET.min(source.len()))];
+    // Each source byte costs at least one wire byte, even after normalizing CRLF.
+    // Look ahead for a CRLF so we can keep it with the last character.
+    let prefix = &source[..source.ceil_char_boundary((left + 2).min(source.len()))];
     for raw in prefix.split_inclusive('\n') {
         if pos.line > end_line {
             break;

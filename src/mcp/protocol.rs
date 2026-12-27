@@ -57,6 +57,11 @@ fn definitions(roots: &[Root]) -> Value {
             }
         }
     });
+    let max_response_bytes = json!({
+        "type":"integer", "enum":search::ResponseBudget::OPTIONS,
+        "default":search::ResponseBudget::DEFAULT.bytes(),
+        "description":"Maximum bytes for the entire response page, including JSON-RPC framing and newline. Keep the same value when paging."
+    });
     let read = json!({
         "name": READ,
         "description": "Read an inclusive range of 1-based lines from indexed source. Use root, path (as file) and generation (as expectedGeneration) from search_source. Concatenate text verbatim (LF). If hasMore, repeat with cursor=nextCursor. Only oversized lines are split, with zero-based UTF-8 byte offsets [startByte,endByte).",
@@ -69,6 +74,7 @@ fn definitions(roots: &[Root]) -> Value {
                 "startLine":{"type":"integer","minimum":1},
                 "endLine":{"type":"integer","minimum":1},
                 "expectedGeneration":{"type":"integer","minimum":1},
+                "maxResponseBytes":max_response_bytes,
                 "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR}
             }
         }
@@ -93,6 +99,7 @@ fn definitions(roots: &[Root]) -> Value {
                     }
                 },
                 "expectedGeneration":{"type":"integer","minimum":1},
+                "maxResponseBytes":max_response_bytes,
                 "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR}
             }
         }

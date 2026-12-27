@@ -12,6 +12,7 @@ use cursor::{Cursor, Cursors};
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
+pub(crate) use page::ResponseBudget;
 pub use page::{Block, BlockHit, FileHits, Line, Page, ScopeStatus};
 use serde::{Deserialize, Serialize};
 use std::{

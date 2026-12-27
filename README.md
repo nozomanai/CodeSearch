@@ -208,14 +208,15 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 将搜索结果中的 `root`、`path` 和 `generation` 分别填入 `read_source` 的 `root`、`file` 和 `expectedGeneration`。例如读取命中行及后续 20 行。
 
 ~~~json
-{"root":"Game","file":"Source/MyActor.cpp","startLine":42,"endLine":62,"expectedGeneration":1}
+{"root":"Game","file":"Source/MyActor.cpp","startLine":42,"endLine":62,"expectedGeneration":1,"maxResponseBytes":8192}
 ~~~
 
 - `root`、`file`、`startLine`、`endLine` 必填。行号从 1 开始，包含首尾两行。起点越界或文件为空时返回 `invalid_arguments`，终点超出文件时读到末尾。
 - 优先匹配搜索返回的原始路径，两种斜杠均可。没有完全匹配时忽略 ASCII 大小写重试，多个候选返回 `ambiguous`。`not_in_index` 表示当前快照没有该文档。读取不会访问磁盘或改变收录范围。
 - 可选的 `expectedGeneration` 保护同一服务实例内的连续操作。代次已变返回 `stale_generation`，应重新搜索。重启服务或切换索引后也应重新搜索，代次编号可能重复。
 - 返回的 `startLine` 和 `endLine` 为本页实际范围。`text` 保留原有换行并将 CRLF 转为 LF。`eof` 表示到达文件末尾，`hasMore` 表示请求区间尚未读完。续读时原参数不变，另加 `cursor` 为上页的 `nextCursor`，将各页 `text` 直接拼接。
-- 整条工具响应仍限 4 KiB。优先按完整行分页，超长单行按 UTF-8 字符边界拆分。该行的各片段均标 `partialLine: true`，`startByte` 与 `endByte` 是行内从 0 开始、左闭右开的 UTF-8 字节区间，不计换行。
+- 可选的 `maxResponseBytes` 限制每页完整响应的字节数，包含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments`。续页时更改预算会返回 `invalid_cursor`。搜索仍固定为 4 KiB。
+- 优先按完整行分页，超长单行按 UTF-8 字符边界拆分。该行的各片段均标 `partialLine: true`，`startByte` 与 `endByte` 是行内从 0 开始、左闭右开的 UTF-8 字节区间，不计换行。
 
 ## 批量读取多个区间
 
@@ -227,6 +228,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
   "arguments": {
     "root": "Game",
     "expectedGeneration": 1,
+    "maxResponseBytes": 8192,
     "ranges": [
       {"file": "Source/MyActor.h", "startLine": 18, "endLine": 23},
       {"file": "Source/MyActor.cpp", "startLine": 42, "endLine": 62}
@@ -237,7 +239,8 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 - `root` 和 `ranges` 必填。每段的 `file`、`startLine`、`endLine` 与 `read_source` 一致，行号从 1 开始，包含首尾行。建议将搜索返回的 `generation` 填入可选的 `expectedGeneration`。
 - 响应包含 `root`、`generation`、`parts` 和 `hasMore`，按需附带 `coverage`、`updating` 和 `nextCursor`。`parts` 按输入顺序返回，`rangeId` 是从 1 开始的输入序号。重复区间各有自己的编号。成功的片段包含实际 `path`、`startLine`、`endLine` 和 `text`。
-- `rangeComplete` 表示这一段已结束。整批是否需要翻页看 `hasMore`。每页限 4 KiB，续页时保留全部参数和区间顺序，传入 `cursor=nextCursor`。按 `rangeId` 直接拼接各页的 `text`。超长行的 `partialLine`、`startByte` 和 `endByte` 与单段读取一致，整行省略这些字段。
+- 在 `ranges` 同级传入可选的 `maxResponseBytes`，同一页的所有区间共用预算。可选值与 `read_source` 一致，默认 4096 字节。
+- `rangeComplete` 表示这一段已结束。整批是否需要翻页看 `hasMore`。续页时保留预算、区间顺序和其余参数，传入 `cursor=nextCursor`。按 `rangeId` 直接拼接各页的 `text`。超长行的 `partialLine`、`startByte` 和 `endByte` 与单段读取一致，整行省略这些字段。
 - 路径未收录时，该段返回 `{"rangeId":2,"error":"not_in_index","rangeComplete":true}`，后续段继续读取。路径有歧义时返回 `ambiguous`，起点超过文件末尾或文件为空时返回 `out_of_range`。终点越界会截到文件末尾。
 - 参数格式错误、指定代次过期或续页时更改区间会使整批失败，分别返回 `invalid_arguments`、`stale_generation` 或 `invalid_cursor`。
 

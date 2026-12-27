@@ -1,7 +1,8 @@
 //! Ordered reads sharing one snapshot, deadline and response budget.
 use super::{
     BOOKMARK_RESERVE, Bookmark, Budget, Config, Coverage, Cursors, Document, Fragment, Position,
-    SearchError, Snapshot, TEXT_BUDGET, find, root_id, validate_range, validate_read, wire_bytes,
+    ResponseBudget, SearchError, Snapshot, find, root_id, validate_range, validate_read,
+    wire_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,8 @@ pub(crate) struct RangesRequest {
     root: String,
     ranges: Vec<Range>,
     expected_generation: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_response_bytes: ResponseBudget,
     cursor: Option<String>,
 }
 
@@ -139,7 +142,7 @@ pub(crate) fn run(
         return Err(SearchError::StaleGeneration);
     }
     let token = request.cursor.take();
-    let binding = cursors.binding(&("read_ranges", &request, TEXT_BUDGET), stats.generation);
+    let binding = cursors.binding(&("read_ranges", &request), stats.generation);
     let mut bookmark = Bookmark::parse(token.as_deref(), cursors, binding)?;
     let root = root_id(config, &request.root)?;
     let mut page = RangesPage {
@@ -151,7 +154,8 @@ pub(crate) fn run(
         has_more: false,
         next_cursor: None,
     };
-    let mut left = TEXT_BUDGET.saturating_sub(wire_bytes(&page) + BOOKMARK_RESERVE);
+    let text_budget = request.max_response_bytes.text_bytes();
+    let mut left = text_budget.saturating_sub(wire_bytes(&page) + BOOKMARK_RESERVE);
     while let Some(range) = request.ranges.get(bookmark.index) {
         budget.check()?;
         let doc = find(snapshot, config, root, &range.file, budget);
@@ -186,6 +190,6 @@ pub(crate) fn run(
     }
     page.has_more = bookmark.index < request.ranges.len();
     page.next_cursor = page.has_more.then(|| bookmark.encode(cursors, binding));
-    debug_assert!(wire_bytes(&page) <= TEXT_BUDGET);
+    debug_assert!(wire_bytes(&page) <= text_budget);
     Ok(page)
 }

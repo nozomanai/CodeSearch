@@ -46,8 +46,10 @@ impl Client {
         let stdout = process.stdout.take().unwrap();
         let (tx, output) = channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if tx.send(line.unwrap()).is_err() {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || tx.send(line).is_err() {
                     break;
                 }
             }
@@ -66,14 +68,19 @@ impl Client {
     }
 
     fn read(&self) -> Value {
+        self.read_with_limit(4096)
+    }
+
+    fn read_with_limit(&self, limit: usize) -> Value {
         let line = self
             .output
             .recv_timeout(Duration::from_secs(5))
             .expect("server did not reply");
+        assert!(line.ends_with('\n'));
         let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["jsonrpc"], "2.0");
         if response["result"].get("content").is_some() {
-            assert!(line.len() < 4096);
+            assert!(line.len() <= limit, "{} bytes exceed {limit}", line.len());
         }
         response
     }
@@ -85,7 +92,11 @@ impl Client {
     fn tool(&mut self, id: Value, name: &str, args: Value) -> Value {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":name,"arguments":args}}));
-        let reply = self.read();
+        let limit = match (name, args["maxResponseBytes"].as_u64()) {
+            ("read_source" | "read_ranges", Some(n @ (8192 | 16384))) => n as usize,
+            _ => 4096,
+        };
+        let reply = self.read_with_limit(limit);
         assert_eq!(reply["id"], id);
         reply
     }
@@ -149,9 +160,11 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     assert_eq!(first["hasMore"], true);
     read["cursor"] = first["nextCursor"].clone();
     let mut ranges = json!({"root":read["root"],"expectedGeneration":original["generation"],
+        "maxResponseBytes":8192,
         "ranges":[{"file":"Source.cpp","startLine":1,"endLine":2001}]});
     let batch = content(&a.tool(json!(15), "read_ranges", ranges.clone()));
     assert_eq!(batch["hasMore"], true);
+    assert!(batch["parts"][0]["endLine"].as_u64().unwrap() > 1000);
     ranges["cursor"] = batch["nextCursor"].clone();
     fs::write(&file, "replacement").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -312,6 +325,15 @@ fn handshake_list_query_paginate_and_close() {
         let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let properties = &tool["inputSchema"]["properties"];
+        if name == "search_source" {
+            assert!(properties.get("maxResponseBytes").is_none());
+        } else {
+            let bytes = &properties["maxResponseBytes"];
+            assert_eq!(bytes["type"], "integer");
+            assert_eq!(bytes["enum"], json!([4096, 8192, 16384]));
+            assert_eq!(bytes["default"], 4096);
+        }
     }
     let mut args = json!({"query":"Tick","wholeWord":true,"limit":2});
     let first = content(&client.call(json!("first"), args.clone()));
@@ -691,6 +713,134 @@ fn reads_exact_snapshot_ranges_without_changing_the_index_or_reopening_files() {
             content(&client.tool(json!(6), "read_source", args.clone()))["error"],
             "not_in_index"
         );
+    }
+    client.close();
+}
+
+#[test]
+fn read_budgets_are_validated_and_bound_to_both_cursors() {
+    let mut client = Client::new();
+    let root =
+        content(&client.call(json!(1), json!({"query":"Quoted"})))["files"][0]["root"].clone();
+    let range = json!({"file":"角色.h","startLine":1,"endLine":8});
+    let mut single = range.clone();
+    single["root"] = root.clone();
+    let batch = json!({"root":root,"ranges":[range]});
+    for (name, args) in [("read_source", single), ("read_ranges", batch)] {
+        for invalid in json!([null, -1, 0, 4095, 8192.5, 12288, 32768, "8192"])
+            .as_array()
+            .unwrap()
+        {
+            let mut bad = args.clone();
+            bad["maxResponseBytes"] = invalid.clone();
+            let reply = client.tool(json!(2), name, bad);
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(content(&reply)["error"], "invalid_arguments");
+        }
+        let default = content(&client.tool(json!(3), name, args.clone()));
+        let mut explicit = args.clone();
+        explicit["maxResponseBytes"] = json!(4096);
+        assert_eq!(
+            content(&client.tool(json!(4), name, explicit.clone())),
+            default
+        );
+        explicit["cursor"] = default["nextCursor"].clone();
+        assert!(explicit["cursor"].is_string());
+        assert_eq!(
+            client.tool(json!(5), name, explicit.clone())["result"]["isError"],
+            false
+        );
+        explicit["maxResponseBytes"] = json!(8192);
+        assert_eq!(
+            content(&client.tool(json!(6), name, explicit))["error"],
+            "invalid_cursor"
+        );
+
+        let mut large = args.clone();
+        large["maxResponseBytes"] = json!(16384);
+        let first = content(&client.tool(json!(7), name, large));
+        let mut changed = args;
+        changed["cursor"] = first["nextCursor"].clone();
+        assert!(changed["cursor"].is_string());
+        assert_eq!(
+            content(&client.tool(json!(8), name, changed))["error"],
+            "invalid_cursor"
+        );
+    }
+    let reply = client.call(json!(9), json!({"query":"Quoted","maxResponseBytes":8192}));
+    assert_eq!(content(&reply)["error"], "invalid_arguments");
+    client.close();
+}
+
+#[test]
+fn read_budgets_grow_whole_pages_and_preserve_split_utf8_lines() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let file = format!(
+        "Engine/Source/Runtime/Engine/Private/{}/角色.cpp",
+        "WorldPartition".repeat(5)
+    );
+    let path = dir.path().join(&file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lines = [
+        "a".repeat(5000),
+        "界".repeat(1600),
+        "汉🦀".repeat(2600) + &"\"\\\t".repeat(240),
+    ];
+    fs::write(path, lines.join("\r\n") + "\r\ntail").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let mut client = Client::spawn(cmd, None);
+    let single = json!({"root":root,"file":file,"startLine":1,"endLine":3});
+    let ranges: Vec<_> = (1..=3)
+        .map(|n| json!({"file":file,"startLine":n,"endLine":n}))
+        .collect();
+    let batch = json!({"root":root,"ranges":ranges});
+    for (name, args) in [("read_source", single), ("read_ranges", batch)] {
+        for (limit, first_page_lines) in [(4096, 0), (8192, 1), (16384, 2)] {
+            let mut request = json!({"jsonrpc":"2.0","id":"a".repeat(190),"method":"tools/call",
+                "params":{"name":name,"arguments":args,
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities":{}}}});
+            request["params"]["arguments"]["maxResponseBytes"] = json!(limit);
+            let mut text = String::new();
+            let mut byte = 0;
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                assert!(pages < 20);
+                client.write(&request);
+                let reply = client.read_with_limit(limit);
+                assert_eq!(reply["result"]["isError"], false);
+                let page = content(&reply);
+                let parts = if name == "read_ranges" {
+                    page["parts"].as_array().unwrap().as_slice()
+                } else {
+                    std::slice::from_ref(&page)
+                };
+                for part in parts {
+                    let chunk = part["text"].as_str().unwrap();
+                    if part["partialLine"] == true {
+                        assert_eq!(part["startByte"], byte);
+                        byte += chunk.strip_suffix('\n').unwrap_or(chunk).len();
+                        assert_eq!(part["endByte"], byte);
+                        if chunk.ends_with('\n') {
+                            byte = 0;
+                        }
+                    }
+                    text.push_str(chunk);
+                }
+                if pages == 1 {
+                    assert!(text.len() > limit / 2);
+                    assert_eq!(text.matches('\n').count(), first_page_lines);
+                }
+                if page["hasMore"] == false {
+                    break;
+                }
+                request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
+            }
+            assert_eq!(text, lines.join("\n") + "\n");
+        }
     }
     client.close();
 }

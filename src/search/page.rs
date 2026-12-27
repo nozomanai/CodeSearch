@@ -4,8 +4,44 @@ use super::{MAX_QUERIES, SearchError, SearchFormat, SearchRequest, lines::Hit};
 use crate::{index::IndexStats, source::Coverage};
 use serde::{Deserialize, Serialize};
 
-// Leave room in 4096 bytes for the JSON-RPC envelope, id and server metadata.
-pub(crate) const TEXT_BUDGET: usize = 3500;
+/// Limit for one complete tool response, including the trailing newline.
+#[derive(Clone, Copy, Deserialize, Hash)]
+#[serde(try_from = "usize")]
+pub(crate) struct ResponseBudget(usize);
+
+impl ResponseBudget {
+    pub const OPTIONS: [usize; 3] = [4096, 8192, 16384];
+    pub const DEFAULT: Self = Self(Self::OPTIONS[0]);
+
+    pub fn bytes(self) -> usize {
+        self.0
+    }
+
+    pub(super) const fn text_bytes(self) -> usize {
+        // Reserve the JSON-RPC envelope, id, server metadata and newline.
+        self.0 - 596
+    }
+}
+
+impl Default for ResponseBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<usize> for ResponseBudget {
+    type Error = &'static str;
+
+    fn try_from(bytes: usize) -> Result<Self, Self::Error> {
+        if Self::OPTIONS.contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err("maxResponseBytes must be 4096, 8192 or 16384")
+        }
+    }
+}
+
+const TEXT_BUDGET: usize = ResponseBudget::DEFAULT.text_bytes();
 pub(super) const BOOKMARK_RESERVE: usize = 144;
 const SNIPPET: usize = 220;
 
