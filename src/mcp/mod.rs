@@ -103,6 +103,9 @@ impl<W: Write> Connection<W> {
                 Request::Read(query) => s
                     .read_until(query, &job.cancelled, job.deadline)
                     .map(|page| serde_json::to_string(&page)),
+                Request::ReadRanges(query) => s
+                    .read_ranges_until(query, &job.cancelled, job.deadline)
+                    .map(|page| serde_json::to_string(&page)),
             });
         let response = match result {
             Ok(text) => tool_result(&id, modern, text?, false),
@@ -194,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_and_expired_queue_jobs_apply_to_both_tools() {
+    fn cancellation_and_expired_queue_jobs_apply_to_all_tools() {
         let dir = tempfile::tempdir().unwrap();
         let service = Service::start(
             Config::new(vec![dir.path().into()], vec![])
@@ -209,6 +212,10 @@ mod tests {
             (
                 "read_source",
                 json!({"root":service.roots()[0].name, "file":"test.cpp", "startLine":1, "endLine":2}),
+            ),
+            (
+                "read_ranges",
+                json!({"root":service.roots()[0].name, "ranges":[{"file":"test.cpp", "startLine":1, "endLine":2}]}),
             ),
         ] {
             let call = |id: u64| {

@@ -10,7 +10,10 @@ use crate::{
     search::{
         self, Budget, Page,
         cursor::Cursors,
-        read::{self, ReadPage, ReadRequest},
+        read::{
+            self, ReadPage, ReadRequest,
+            ranges::{self, RangesPage, RangesRequest},
+        },
     },
     source::Catalog,
 };
@@ -213,6 +216,25 @@ impl Service {
         request.validate()?;
         let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
             read::run(snapshot, &self.config, &self.cursors, request, budget)
+        })?;
+        page.updating = updating;
+        Ok(page)
+    }
+
+    pub(crate) fn read_ranges_until(
+        &self,
+        request: RangesRequest,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<RangesPage, SearchError> {
+        let budget = Budget {
+            cancelled,
+            deadline,
+        };
+        budget.check()?;
+        request.validate()?;
+        let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
+            ranges::run(snapshot, &self.config, &self.cursors, request, budget)
         })?;
         page.updating = updating;
         Ok(page)

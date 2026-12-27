@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 const SEARCH: &str = "search_source";
 const READ: &str = "read_source";
+const READ_RANGES: &str = "read_ranges";
 const MODERN: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -72,7 +73,31 @@ fn definitions(roots: &[Root]) -> Value {
             }
         }
     });
-    let mut tools = vec![search, read];
+    let ranges = json!({
+        "name": READ_RANGES,
+        "description": "Read 1-8 inclusive line ranges across files in one indexed root and snapshot. Use search_source paths as file and generation as expectedGeneration. Parts follow input order. Concatenate text (LF) by 1-based rangeId until rangeComplete. Partial lines use UTF-8 byte offsets [startByte,endByte). Missing, ambiguous or out-of-range reads report per-part errors. If hasMore, repeat unchanged arguments including the full ordered ranges with cursor=nextCursor.",
+        "annotations": annotations,
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["root","ranges"],
+            "properties":{
+                "root":{"type":"string","enum":names},
+                "ranges":{
+                    "type":"array","minItems":1,"maxItems":search::read::ranges::MAX_RANGES,
+                    "items":{
+                        "type":"object","additionalProperties":false,"required":["file","startLine","endLine"],
+                        "properties":{
+                            "file":{"type":"string","minLength":1,"maxLength":search::MAX_PATH},
+                            "startLine":{"type":"integer","minimum":1},
+                            "endLine":{"type":"integer","minimum":1}
+                        }
+                    }
+                },
+                "expectedGeneration":{"type":"integer","minimum":1},
+                "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR}
+            }
+        }
+    });
+    let mut tools = vec![search, read, ranges];
     if roots.is_empty() {
         // An idle desktop owner still accepts handshakes. Empty enums are invalid.
         for tool in &mut tools {
@@ -85,6 +110,7 @@ fn definitions(roots: &[Root]) -> Value {
 pub(super) enum Request {
     Search(SearchRequest),
     Read(search::read::ReadRequest),
+    ReadRanges(search::read::ranges::RangesRequest),
 }
 
 pub(super) struct Call {
@@ -200,6 +226,26 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
                 }
                 Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
+                Some(READ_RANGES) => {
+                    // Serde accepts positional structs and null for Option<T>.
+                    // The schema requires named fields and omission of unset options.
+                    if args
+                        .get("ranges")
+                        .and_then(Value::as_array)
+                        .is_none_or(|rs| rs.iter().any(|r| !r.is_object()))
+                        || args.get("expectedGeneration").is_some_and(Value::is_null)
+                        || args.get("cursor").is_some_and(Value::is_null)
+                    {
+                        return Action::Reply(failure(
+                            &id,
+                            modern,
+                            SearchError::Invalid(
+                                "provide an array of range objects and omit unset optional arguments",
+                            ),
+                        ));
+                    }
+                    serde_json::from_value(args).map(Request::ReadRanges)
+                }
                 _ => return Action::Reply(error(&id, -32602, "Unknown tool; see tools/list")),
             };
             let request = match parsed {

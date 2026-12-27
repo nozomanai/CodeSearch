@@ -148,6 +148,11 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let first = content(&a.tool(json!(11), "read_source", read.clone()));
     assert_eq!(first["hasMore"], true);
     read["cursor"] = first["nextCursor"].clone();
+    let mut ranges = json!({"root":read["root"],"expectedGeneration":original["generation"],
+        "ranges":[{"file":"Source.cpp","startLine":1,"endLine":2001}]});
+    let batch = content(&a.tool(json!(15), "read_ranges", ranges.clone()));
+    assert_eq!(batch["hasMore"], true);
+    ranges["cursor"] = batch["nextCursor"].clone();
     fs::write(&file, "replacement").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let updated = loop {
@@ -159,6 +164,10 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(updated["generation"], 2);
+    assert_eq!(
+        content(&a.tool(json!(16), "read_ranges", ranges))["error"],
+        "stale_generation"
+    );
     assert_eq!(
         content(&a.tool(json!(12), "read_source", read.clone()))["error"],
         "invalid_cursor"
@@ -262,7 +271,7 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("ttlMs").is_none());
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 2);
+    assert_eq!(listed.len(), 3);
     let search = listed
         .iter()
         .find(|t| t["name"] == "search_source")
@@ -288,7 +297,18 @@ fn handshake_list_query_paginate_and_close() {
     let format = &schema["properties"]["format"];
     assert_eq!(format["enum"], json!(["matches", "blocks"]));
     assert_eq!(format["default"], "matches");
-    for name in ["search_source", "read_source"] {
+    let batch = listed.iter().find(|t| t["name"] == "read_ranges").unwrap();
+    let schema = &batch["inputSchema"];
+    assert_eq!(schema["required"], json!(["root", "ranges"]));
+    let ranges = &schema["properties"]["ranges"];
+    assert_eq!(ranges["minItems"], 1);
+    assert_eq!(ranges["maxItems"], 8);
+    assert_eq!(ranges["items"]["additionalProperties"], false);
+    assert_eq!(
+        ranges["items"]["required"],
+        json!(["file", "startLine", "endLine"])
+    );
+    for name in ["search_source", "read_source", "read_ranges"] {
         let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
@@ -757,5 +777,257 @@ fn read_continuations_split_only_oversized_lines() {
         content(&client.tool(json!(8), "read_source", args))["error"],
         "invalid_cursor"
     );
+    client.close();
+}
+
+#[test]
+fn read_ranges_returns_six_files_in_one_snapshot_and_matches_single_reads() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("UnrealEngine-Angelscript");
+    let prefix = "Engine/Source/Runtime/Engine/Private/WorldPartition";
+    fs::create_dir_all(root.join(prefix)).unwrap();
+    let mut ranges = Vec::new();
+    for n in 1..=6 {
+        let file = format!("{prefix}/WorldPartitionStreamingPolicy{n}.cpp");
+        let text = format!(
+            "// {n}\r\n{}\r\ntail",
+            "\tif (ready) { return true; }\r\n".repeat(8)
+        );
+        fs::write(root.join(&file), text).unwrap();
+        ranges.push(json!({"file":file,"startLine":2,"endLine":10}));
+    }
+    fs::write(root.join("binary.cpp"), [0; 100]).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--engine-root"]).arg(&root);
+    let mut client = Client::spawn(cmd, Some(dir));
+    let search = content(&client.call(json!(1), json!({"query":"ready"})));
+    let args = json!({"root":"unrealengine-angelscript", "ranges":ranges,
+                      "expectedGeneration":search["generation"]});
+    fs::write(root.join(ranges[0]["file"].as_str().unwrap()), "changed").unwrap();
+    let page = content(&client.tool(json!(2), "read_ranges", args));
+    assert_eq!(page["generation"], search["generation"]);
+    assert_eq!(page["root"], "UnrealEngine-Angelscript");
+    assert_eq!(page["coverage"]["binary"], 1);
+    assert_eq!(page["hasMore"], false);
+    assert!(page.get("nextCursor").is_none());
+    assert_eq!(page["parts"].as_array().unwrap().len(), 6);
+    for (i, mut range) in ranges.into_iter().enumerate() {
+        range["root"] = page["root"].clone();
+        range["expectedGeneration"] = page["generation"].clone();
+        let single = content(&client.tool(json!(3), "read_source", range));
+        let part = &page["parts"][i];
+        assert_eq!(part["rangeId"], i + 1);
+        assert_eq!(part["rangeComplete"], true);
+        assert_eq!(
+            part["text"],
+            "\tif (ready) { return true; }\n".repeat(8) + "\n"
+        );
+        for key in ["path", "startLine", "endLine", "text"] {
+            assert_eq!(part[key], single[key]);
+        }
+    }
+    client.close();
+}
+
+#[test]
+fn read_ranges_keeps_duplicates_and_isolates_lookup_and_eof_errors() {
+    let mut client = Client::new();
+    let root = content(&client.call(json!(1), json!({"query":"one"})))["files"][0]["root"].clone();
+    let first = json!({"file":"TEST.cpp","startLine":2,"endLine":3});
+    let missing = json!({"file":"missing.h","startLine":1,"endLine":1});
+    let past_end = json!({"file":"test.cpp","startLine":6,"endLine":8});
+    let tail = json!({"file":"test.cpp","startLine":5,"endLine":99});
+    let reply = client.tool(
+        json!(2),
+        "read_ranges",
+        json!({
+            "root":root, "ranges":[first,missing,first,past_end,tail,missing,first,tail]
+        }),
+    );
+    assert_eq!(reply["result"]["isError"], false);
+    let page = content(&reply);
+    assert_eq!(page["hasMore"], false);
+    let parts = page["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 8);
+    for (i, part) in parts.iter().enumerate() {
+        assert_eq!(part["rangeId"], i + 1);
+        assert_eq!(part["rangeComplete"], true);
+        match i + 1 {
+            1 | 3 | 7 => {
+                assert_eq!(part["path"], "test.cpp");
+                assert_eq!(part["text"], "Tick()\nTickComponent()\n");
+            }
+            2 | 6 => assert_eq!(
+                *part,
+                json!({"rangeId":i+1,"rangeComplete":true,"error":"not_in_index"})
+            ),
+            4 => assert_eq!(part["error"], "out_of_range"),
+            _ => {
+                assert_eq!(part["endLine"], 5);
+                assert_eq!(part["text"], "Tick()\n");
+            }
+        }
+    }
+    client.close();
+}
+
+#[test]
+fn read_ranges_rejects_invalid_batches_before_returning_any_parts() {
+    let mut client = Client::new();
+    let root = content(&client.call(json!(1), json!({"query":"one"})))["files"][0]["root"].clone();
+    let valid = json!({"file":"test.cpp","startLine":1,"endLine":2});
+    for args in [
+        json!({"ranges":[valid]}),
+        json!({"root":"unknown","ranges":[valid]}),
+        json!({"root":root,"ranges":[]}),
+        json!({"root":root,"ranges":[["test.cpp",1,2]]}),
+        json!([root, [valid], null, null]),
+        json!({"root":root,"ranges":vec![valid.clone(); 9]}),
+        json!({"root":root,"ranges":[valid,{"file":"x.h","startLine":1}]}),
+        json!({"root":root,"ranges":[valid,{"file":"x.h","startLine":2,"endLine":1}]}),
+        json!({"root":root,"ranges":[{"file":"x.h","startLine":0,"endLine":1}]}),
+        json!({"root":root,"ranges":[{"file":" ","startLine":1,"endLine":1}]}),
+        json!({"root":root,"ranges":[{"root":root,"file":"x.h","startLine":1,"endLine":1}]}),
+        json!({"root":root,"ranges":[valid],"expectedGeneration":0}),
+        json!({"root":root,"ranges":[valid],"expectedGeneration":null}),
+        json!({"root":root,"ranges":[valid],"cursor":null}),
+        json!({"root":root,"ranges":[valid],"file":"test.cpp"}),
+    ] {
+        let reply = client.tool(json!(2), "read_ranges", args);
+        assert_eq!(reply["result"]["isError"], true);
+        let error = content(&reply);
+        assert_eq!(error["error"], "invalid_arguments");
+        assert!(error.get("parts").is_none());
+    }
+    let args = json!({"root":root,"ranges":[valid],"expectedGeneration":2});
+    assert_eq!(
+        content(&client.tool(json!(3), "read_ranges", args))["error"],
+        "stale_generation"
+    );
+    client.close();
+}
+
+#[test]
+fn read_ranges_resumes_between_and_within_ranges_and_binds_the_full_request() {
+    let dir = tempdir().unwrap();
+    let first = "a".repeat(2900);
+    let second = "好".repeat(300);
+    let long = "汉字\"\\\t🦀".repeat(600);
+    let body = format!(
+        "{first}\r\n{second}\r\n{long}\r\n{}",
+        "line\r\n".repeat(900)
+    );
+    fs::write(dir.path().join("many.cpp"), &body).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let mut client = Client::spawn(cmd, None);
+    let mut args = json!({"root":root,"expectedGeneration":1,"ranges":[
+        {"file":"many.cpp","startLine":1,"endLine":1},
+        {"file":"many.cpp","startLine":2,"endLine":2},
+        {"file":"many.cpp","startLine":3,"endLine":903}
+    ]});
+    let page = content(&client.tool(json!(1), "read_ranges", args.clone()));
+    assert_eq!(page["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(page["parts"][0]["text"], first + "\n");
+    assert_eq!(page["parts"][0]["rangeComplete"], true);
+    assert_eq!(page["hasMore"], true);
+    args["cursor"] = page["nextCursor"].clone();
+    let mut reordered = args.clone();
+    reordered["ranges"].as_array_mut().unwrap().swap(0, 1);
+    let mut changed = args.clone();
+    changed["ranges"][2]["endLine"] = json!(902);
+    let mut altered = args.clone();
+    altered["cursor"] = json!(format!("{}0", args["cursor"].as_str().unwrap()));
+    for invalid in [reordered, changed, altered] {
+        assert_eq!(
+            content(&client.tool(json!(2), "read_ranges", invalid))["error"],
+            "invalid_cursor"
+        );
+    }
+    let single =
+        json!({"root":root,"file":"many.cpp","startLine":2,"endLine":2,"cursor":args["cursor"]});
+    assert_eq!(
+        content(&client.tool(json!(3), "read_source", single))["error"],
+        "invalid_cursor"
+    );
+
+    let mut text = String::new();
+    let mut line = 2;
+    let mut byte = 0;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages < 32);
+        let page = content(&client.tool(json!("a".repeat(190)), "read_ranges", args.clone()));
+        let parts = page["parts"].as_array().unwrap();
+        assert!(!parts.is_empty());
+        for part in parts {
+            assert_eq!(part["startLine"], line);
+            let chunk = part["text"].as_str().unwrap();
+            assert!(!chunk.is_empty());
+            if line == 2 {
+                assert_eq!(part["rangeId"], 2);
+                assert_eq!(part["rangeComplete"], true);
+                assert_eq!(chunk, format!("{second}\n"));
+            } else {
+                assert_eq!(part["rangeId"], 3);
+                assert_eq!(part["rangeComplete"], page["hasMore"] == false);
+            }
+            if line == 3 {
+                assert_eq!(part["partialLine"], true);
+                assert_eq!(part["startByte"], byte);
+                byte += chunk.strip_suffix('\n').unwrap_or(chunk).len();
+                assert_eq!(part["endByte"], byte);
+                if chunk.ends_with('\n') {
+                    assert_eq!(byte, long.len());
+                }
+            } else {
+                assert!(part.get("startByte").is_none() && part.get("endByte").is_none());
+            }
+            text.push_str(chunk);
+            line += chunk.matches('\n').count();
+            assert_eq!(
+                part["endLine"],
+                if chunk.ends_with('\n') {
+                    line - 1
+                } else {
+                    line
+                }
+            );
+        }
+        if page["hasMore"] == false {
+            assert!(page.get("nextCursor").is_none());
+            break;
+        }
+        assert_ne!(page["nextCursor"], args["cursor"]);
+        args["cursor"] = page["nextCursor"].clone();
+    }
+    assert_eq!(line, 904);
+    assert_eq!(
+        text,
+        body.split_once("\r\n").unwrap().1.replace("\r\n", "\n")
+    );
+
+    // A deferred error has no document offset. Resume at its input index.
+    let mut ranges = vec![json!({"file":"missing.h","startLine":1,"endLine":1}); 8];
+    ranges[0] = args["ranges"][0].clone();
+    let mut errors = json!({"root":root,"ranges":ranges});
+    let a = content(&client.tool(json!(4), "read_ranges", errors.clone()));
+    assert_eq!(a["hasMore"], true);
+    errors["cursor"] = a["nextCursor"].clone();
+    let b = content(&client.tool(json!(5), "read_ranges", errors));
+    assert_eq!(b["hasMore"], false);
+    let parts: Vec<_> = a["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(b["parts"].as_array().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 8);
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        assert_eq!(part["rangeId"], i + 1);
+        assert_eq!(part["error"], "not_in_index");
+    }
     client.close();
 }

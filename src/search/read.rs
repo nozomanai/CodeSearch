@@ -1,4 +1,6 @@
 //! Range reads operate entirely on the existing sorted snapshot.
+pub(crate) mod ranges;
+
 use super::{
     Budget, SearchError,
     cursor::{self, Cursors},
@@ -26,25 +28,32 @@ pub(crate) struct ReadRequest {
 
 impl ReadRequest {
     pub fn validate(&self) -> Result<(), SearchError> {
-        validate_path(&self.root)?;
-        validate_path(&self.file)?;
-        if self.start_line == 0
-            || self.end_line < self.start_line
-            || self.expected_generation == Some(0)
-        {
-            return Err(SearchError::Invalid(
-                "require 1 <= startLine <= endLine and a positive expectedGeneration if specified",
-            ));
-        }
-        if self
-            .cursor
-            .as_ref()
-            .is_some_and(|c| c.len() > cursor::MAX_CURSOR)
-        {
-            return Err(SearchError::Cursor);
-        }
-        Ok(())
+        validate_read(&self.root, self.expected_generation, self.cursor.as_deref())?;
+        validate_range(&self.file, self.start_line, self.end_line)
     }
+}
+
+fn validate_read(
+    root: &str,
+    generation: Option<u64>,
+    token: Option<&str>,
+) -> Result<(), SearchError> {
+    validate_path(root)?;
+    if generation == Some(0) {
+        return Err(SearchError::Invalid("expectedGeneration must be positive"));
+    }
+    if token.is_some_and(|c| c.len() > cursor::MAX_CURSOR) {
+        return Err(SearchError::Cursor);
+    }
+    Ok(())
+}
+
+fn validate_range(file: &str, start: usize, end: usize) -> Result<(), SearchError> {
+    validate_path(file)?;
+    if start == 0 || end < start {
+        return Err(SearchError::Invalid("require 1 <= startLine <= endLine"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -56,30 +65,41 @@ pub(crate) struct ReadPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<Coverage>,
     root: String,
-    path: String,
-    start_line: usize,
-    end_line: usize,
-    text: String,
-    partial_line: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    start_byte: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    end_byte: Option<usize>,
+    #[serde(flatten)]
+    fragment: Fragment,
     eof: bool,
     has_more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Fragment {
+    path: String,
+    start_line: usize,
+    end_line: usize,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial_line: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_byte: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_byte: Option<usize>,
+}
+
 fn find<'a>(
     snapshot: &'a Snapshot,
-    key: &Key,
+    config: &Config,
+    root: usize,
+    file: &str,
     budget: &Budget<'_>,
 ) -> Result<&'a Document, SearchError> {
+    let key = Key::new(root, config.roots[root].engine, &file.replace('\\', "/"));
     let segments = &snapshot.segments;
-    let i = segments.partition_point(|s| &s.docs.last().unwrap().key < key);
+    let i = segments.partition_point(|s| s.docs.last().unwrap().key < key);
     if let Some(segment) = segments.get(i)
-        && let Ok(j) = segment.docs.binary_search_by(|d| d.key.cmp(key))
+        && let Ok(j) = segment.docs.binary_search_by(|d| d.key.cmp(&key))
     {
         return Ok(&segment.docs[j]);
     }
@@ -99,35 +119,52 @@ struct Position {
     byte: usize,
 }
 
-impl Position {
+// A page can end between ranges, before the next document has been located.
+#[derive(Default, Hash)]
+struct Bookmark {
+    index: usize,
+    position: Option<Position>,
+}
+
+impl Bookmark {
     fn encode(&self, cursors: &Cursors, binding: u64) -> String {
-        format!(
-            "r.{:x}.{:x}.{:x}.{:x}",
-            self.line,
-            self.offset,
-            self.byte,
-            cursors.binding(self, binding)
-        )
+        let tag = cursors.binding(self, binding);
+        match self.position {
+            Some(p) => format!(
+                "r.{:x}.{:x}.{:x}.{:x}.{tag:x}",
+                self.index, p.line, p.offset, p.byte
+            ),
+            None => format!("r.{:x}.{tag:x}", self.index),
+        }
     }
 
-    fn parse(raw: &str, cursors: &Cursors, binding: u64) -> Result<Self, SearchError> {
-        let mut parts = raw.split('.').skip(1);
-        let mut field = || {
-            usize::from_str_radix(parts.next().ok_or(SearchError::Cursor)?, 16)
-                .map_err(|_| SearchError::Cursor)
+    fn parse(raw: Option<&str>, cursors: &Cursors, binding: u64) -> Result<Self, SearchError> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
         };
-        let pos = Self {
-            line: field()?,
-            offset: field()?,
-            byte: field()?,
+        let (fields, _) = raw.rsplit_once('.').ok_or(SearchError::Cursor)?;
+        let mut parts = fields.split('.').skip(1);
+        let field = |s: &str| usize::from_str_radix(s, 16).map_err(|_| SearchError::Cursor);
+        let index = field(parts.next().ok_or(SearchError::Cursor)?)?;
+        let position = match (parts.next(), parts.next(), parts.next()) {
+            (Some(line), Some(offset), Some(byte)) => Some(Position {
+                line: field(line)?,
+                offset: field(offset)?,
+                byte: field(byte)?,
+            }),
+            (None, None, None) => None,
+            _ => return Err(SearchError::Cursor),
         };
-        if pos.encode(cursors, binding) != raw {
+        let bookmark = Self { index, position };
+        if bookmark.encode(cursors, binding) != raw {
             return Err(SearchError::Cursor);
         }
-        Ok(pos)
+        Ok(bookmark)
     }
+}
 
-    fn first(text: &str, line: usize, budget: &Budget<'_>) -> Result<Self, SearchError> {
+impl Position {
+    fn first(text: &str, line: usize, budget: &Budget<'_>) -> Result<Option<Self>, SearchError> {
         let mut skip = line - 1;
         let mut offset = 0;
         for block in text.as_bytes().chunks(64 * 1024) {
@@ -144,16 +181,52 @@ impl Position {
             skip -= count;
             offset += block.len();
         }
-        if offset >= text.len() {
-            return Err(SearchError::Invalid(
-                "startLine is past the end of the indexed file",
-            ));
-        }
-        Ok(Self {
+        Ok((offset < text.len()).then_some(Self {
             line,
             offset,
             byte: 0,
-        })
+        }))
+    }
+}
+
+impl Fragment {
+    // Reserve the largest possible metadata before measuring available text space.
+    fn new(doc: &Document, start: Position, end_line: usize) -> Self {
+        Self {
+            path: doc.key.path.to_string(),
+            start_line: start.line,
+            end_line,
+            text: String::new(),
+            partial_line: Some(false),
+            start_byte: Some(start.byte),
+            end_byte: Some(doc.text.len()),
+        }
+    }
+
+    fn fill(
+        &mut self,
+        doc: &Document,
+        start: Position,
+        available: usize,
+        allow_split: bool,
+    ) -> Result<Position, SearchError> {
+        let source = doc.text.get(start.offset..).ok_or(SearchError::Cursor)?;
+        let next = advance(source, start, self.end_line, available, allow_split)?;
+        self.text = doc.text[start.offset..next.offset].replace("\r\n", "\n");
+        self.end_line = if next.byte == 0 {
+            next.line - 1
+        } else {
+            next.line
+        };
+        if start.byte != 0 || next.byte != 0 {
+            self.partial_line = Some(true);
+            let body = self.text.strip_suffix('\n').unwrap_or(&self.text);
+            self.end_byte = Some(start.byte + body.len());
+        } else {
+            self.start_byte = None;
+            self.end_byte = None;
+        }
+        Ok(next)
     }
 }
 
@@ -174,59 +247,36 @@ pub(crate) fn run(
     }
     let token = request.cursor.take();
     let binding = cursors.binding(&("read_source", &request), stats.generation);
-    let resume = token
-        .map(|c| Position::parse(&c, cursors, binding))
-        .transpose()?;
+    let resume = Bookmark::parse(token.as_deref(), cursors, binding)?;
     let root = root_id(config, &request.root)?;
-    let key = Key::new(
-        root,
-        config.roots[root].engine,
-        &request.file.replace('\\', "/"),
-    );
-    let doc = find(snapshot, &key, budget)?;
-    let start = match resume {
+    let doc = find(snapshot, config, root, &request.file, budget)?;
+    let start = match resume.position {
         Some(pos) => pos,
-        None => Position::first(&doc.text, request.start_line, budget)?,
+        None => Position::first(&doc.text, request.start_line, budget)?.ok_or(
+            SearchError::Invalid("startLine is past the end of the indexed file"),
+        )?,
     };
     let mut page = ReadPage {
         generation: stats.generation,
         updating: true,
         coverage: (stats.coverage != Coverage::default()).then_some(stats.coverage),
         root: config.roots[root].name.clone(),
-        path: doc.key.path.to_string(),
-        start_line: start.line,
-        end_line: request.end_line,
-        text: String::new(),
-        partial_line: false,
-        start_byte: Some(start.byte),
-        end_byte: Some(doc.text.len()),
+        fragment: Fragment::new(doc, start, request.end_line),
         eof: false,
         has_more: false,
         next_cursor: None,
     };
-    // Size the largest possible metadata (including updating and byte offsets)
-    // before adding source. The service sets the real updating state afterwards.
     let available = TEXT_BUDGET.saturating_sub(wire_bytes(&page) + BOOKMARK_RESERVE);
-    let source = doc.text.get(start.offset..).ok_or(SearchError::Cursor)?;
-    let next = advance(source, start, request.end_line, available)?;
-    page.text = doc.text[start.offset..next.offset].replace("\r\n", "\n");
-    page.end_line = if next.byte == 0 {
-        next.line - 1
-    } else {
-        next.line
-    };
-    page.partial_line = start.byte != 0 || next.byte != 0;
-    if page.partial_line {
-        // A partial line is always alone on its page, including its last fragment.
-        let body = page.text.strip_suffix('\n').unwrap_or(&page.text);
-        page.end_byte = Some(start.byte + body.len());
-    } else {
-        page.start_byte = None;
-        page.end_byte = None;
-    }
+    let next = page.fragment.fill(doc, start, available, true)?;
     page.eof = next.offset == doc.text.len();
     page.has_more = !page.eof && next.line <= request.end_line;
-    page.next_cursor = page.has_more.then(|| next.encode(cursors, binding));
+    page.next_cursor = page.has_more.then(|| {
+        Bookmark {
+            index: 0,
+            position: Some(next),
+        }
+        .encode(cursors, binding)
+    });
     debug_assert!(wire_bytes(&page) <= TEXT_BUDGET);
     Ok(page)
 }
@@ -238,6 +288,7 @@ fn advance(
     mut pos: Position,
     end_line: usize,
     mut left: usize,
+    allow_split: bool,
 ) -> Result<Position, SearchError> {
     let empty = wire_bytes(&"");
     let cost = |s: &str| wire_bytes(&s) - empty;
@@ -257,6 +308,10 @@ fn advance(
         if !complete || size > left {
             if pos.offset != start {
                 break;
+            }
+            // Try a fresh page before splitting the first line of a new range.
+            if !allow_split {
+                return Err(SearchError::TooLarge);
             }
             // Keep the last character with its line ending, even if only
             // the newline exceeded the budget. Never split a CRLF.
