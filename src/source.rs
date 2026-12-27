@@ -6,7 +6,7 @@ use encoding_rs::{GBK, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -24,10 +24,12 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    const THIRD_PARTY: u8 = 3;
+
     pub(crate) fn new(root: usize, engine: bool, path: &str) -> Self {
         let parts = || path.split('/');
         let tier = if parts().any(|p| p.eq_ignore_ascii_case("ThirdParty")) {
-            3
+            Self::THIRD_PARTY
         } else if engine {
             2
         } else if parts().any(|p| p.eq_ignore_ascii_case("Plugins")) {
@@ -118,75 +120,113 @@ pub struct Coverage {
     pub lossy: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Modified,
+    Structural,
+    MovedFrom,
+}
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     entries: BTreeMap<Key, Entry>,
-    directories: HashSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
     walk_errors: usize,
+    // Dense, in search order. Ordinary saves replace only the changed
+    // references instead of cloning the entire engine's documents.
+    docs: Vec<Arc<Document>>,
+    coverage: Coverage,
+}
+
+#[derive(Default)]
+struct Scan {
+    tasks: Vec<(Key, Stamp)>,
+    directories: BTreeSet<PathBuf>,
+    errors: usize,
+}
+
+impl Scan {
+    fn walk(&mut self, config: &Config, i: usize, path: &Path, progress: &Progress) {
+        let root = &config.roots[i];
+        let walk = WalkDir::new(path)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                let Ok(rel) = entry.path().strip_prefix(&root.path) else {
+                    return false;
+                };
+                if !rel.as_os_str().is_empty() && !config.allowed(rel, entry.file_type().is_dir()) {
+                    return false;
+                }
+                !entry.path_is_symlink()
+                    && (!entry.file_type().is_dir() || entry.metadata().is_ok_and(|m| !is_link(&m)))
+            });
+        for item in walk {
+            if progress.stopped() {
+                return;
+            }
+            let entry = match item {
+                Ok(e) => e,
+                Err(e) => {
+                    log_issue(&mut self.errors, e);
+                    continue;
+                }
+            };
+            if entry.file_type().is_dir() {
+                self.directories.insert(entry.into_path());
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&root.path)
+                .expect("walk is rooted");
+            let Some(s) = relative_name(rel) else {
+                log_issue(&mut self.errors, "unsupported source path");
+                continue;
+            };
+            let meta = match entry.metadata() {
+                Ok(m) if !is_link(&m) => m,
+                Ok(_) => continue,
+                Err(e) => {
+                    log_issue(&mut self.errors, e);
+                    continue;
+                }
+            };
+            self.tasks
+                .push((Key::new(i, root.engine, &s), Stamp::from(&meta)));
+            progress.found(self.tasks.len());
+        }
+    }
 }
 
 impl Catalog {
-    /// Initial build, directory reconciliation and recovery after event loss.
-    /// Ordinary periodic checks reuse files with unchanged size and modification time.
+    /// Initial build, periodic reconciliation and recovery after event loss.
     pub fn scan(&mut self, config: &Config, force: bool, progress: &Progress) {
-        let mut tasks = Vec::new();
-        let mut directories = HashSet::new();
-        let mut errors = 0;
+        let mut scan = Scan::default();
         for (i, root) in config.roots.iter().enumerate() {
-            let walk = WalkDir::new(&root.path)
-                .follow_root_links(false)
-                .into_iter()
-                .filter_entry(|entry| {
-                    let Ok(rel) = entry.path().strip_prefix(&root.path) else {
-                        return false;
-                    };
-                    if entry.depth() > 0 && !config.allowed(rel, entry.file_type().is_dir()) {
-                        return false;
-                    }
-                    !entry.path_is_symlink()
-                        && (!entry.file_type().is_dir()
-                            || entry.metadata().is_ok_and(|m| !is_link(&m)))
-                });
-            for item in walk {
-                if progress.stopped() {
-                    return;
-                }
-                let entry = match item {
-                    Ok(e) => e,
-                    Err(e) => {
-                        log_issue(&mut errors, e);
-                        continue;
-                    }
-                };
-                if entry.file_type().is_dir() {
-                    directories.insert(entry.into_path());
-                    continue;
-                }
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let rel = entry
-                    .path()
-                    .strip_prefix(&root.path)
-                    .expect("walk is rooted");
-                let Some(s) = relative_name(rel) else {
-                    log_issue(&mut errors, "unsupported source path");
-                    continue;
-                };
-                let meta = match entry.metadata() {
-                    Ok(m) if !is_link(&m) => m,
-                    Ok(_) => continue,
-                    Err(e) => {
-                        log_issue(&mut errors, e);
-                        continue;
-                    }
-                };
-                tasks.push((Key::new(i, root.engine, &s), Stamp::from(&meta)));
-                progress.found(tasks.len());
-            }
+            scan.walk(config, i, &root.path, progress);
         }
+        let Some(loaded) = self.read(config, scan.tasks, force, progress) else {
+            return;
+        };
+        self.entries = loaded.into_iter().collect();
+        self.directories = scan.directories;
+        self.walk_errors = scan.errors;
+        self.collect_documents();
+    }
+
+    fn read(
+        &self,
+        config: &Config,
+        tasks: Vec<(Key, Stamp)>,
+        force: bool,
+        progress: &Progress,
+    ) -> Option<Vec<(Key, Entry)>> {
         progress.reading();
-        let loaded: Option<Vec<_>> = tasks
+        tasks
             .into_par_iter()
             .map(|(key, stamp)| {
                 if progress.stopped() {
@@ -206,11 +246,37 @@ impl Catalog {
                 progress.loaded();
                 Some((key, entry))
             })
+            .collect()
+    }
+
+    // Both trees order descendants contiguously. A directory can span
+    // several search tiers, e.g. when it contains Plugins and ThirdParty.
+    fn forget_directory(&mut self, path: &Path, root: usize, rel: &str, removed: &mut Vec<Key>) {
+        let dirs: Vec<_> = self
+            .directories
+            .range(path.to_owned()..)
+            .take_while(|p| p.starts_with(path))
+            .cloned()
             .collect();
-        let Some(loaded) = loaded else { return };
-        self.entries = loaded.into_iter().collect();
-        self.directories = directories;
-        self.walk_errors = errors;
+        for dir in dirs {
+            self.directories.remove(&dir);
+        }
+        let prefix: Arc<str> = format!("{rel}/").into();
+        for tier in 0..=Key::THIRD_PARTY {
+            let start = Key {
+                tier,
+                root,
+                path: Arc::clone(&prefix),
+            };
+            removed.extend(
+                self.entries
+                    .range(&start..)
+                    .take_while(|(key, _)| {
+                        key.group() == start.group() && key.path.starts_with(prefix.as_ref())
+                    })
+                    .map(|(key, _)| key.clone()),
+            );
+        }
     }
 
     /// Edits re-read even if size and timestamp did not change. Renames are a
@@ -218,14 +284,22 @@ impl Catalog {
     pub fn apply(
         &mut self,
         config: &Config,
-        paths: &HashSet<PathBuf>,
+        paths: &BTreeMap<PathBuf, Change>,
         progress: &Progress,
     ) -> bool {
+        let mut scan = Scan::default();
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        let mut subtree: Option<&PathBuf> = None;
         let mut reconcile = false;
-        let mut changed = false;
-        for path in paths {
+        for (path, change) in paths {
             if progress.stopped() {
                 return false;
+            }
+            // Paths are sorted parent-first. A subtree walk already reads
+            // every file in it, including explicit same-stamp edits.
+            if subtree.is_some_and(|dir| path.starts_with(dir)) {
+                continue;
             }
             let Some((i, root, rel)) = config
                 .roots
@@ -238,49 +312,106 @@ impl Catalog {
             if !config.allowed_ancestors(rel) {
                 continue;
             }
-            if rel.as_os_str().is_empty() || self.directories.contains(path) {
+            // Windows can still resolve the old spelling after a case-only
+            // rename. The new name has its own notification.
+            let meta = if *change == Change::MovedFrom {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                fs::symlink_metadata(path)
+            };
+            let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir() && !is_link(m));
+            let was_dir = self.directories.contains(path);
+            if *change == Change::Modified && was_dir && is_dir {
+                continue;
+            }
+            // Defer global metadata reconciliation until after explicitly
+            // notified files have been read, even if their stamps match.
+            if rel.as_os_str().is_empty() || (was_dir || is_dir) && self.walk_errors != 0 {
                 reconcile = true;
                 continue;
             }
-            let meta = fs::symlink_metadata(path);
-            if meta.as_ref().is_ok_and(|m| m.is_dir() && !is_link(m)) {
-                reconcile |= config.allowed(rel, true);
+            let Some(name) = relative_name(rel) else {
                 continue;
+            };
+            if was_dir {
+                self.forget_directory(path, i, &name, &mut removed);
+            }
+            if is_dir && config.allowed(rel, true) && safe_parents(path, &root.path) {
+                scan.walk(config, i, path, progress);
+            }
+            if was_dir || is_dir || *change == Change::MovedFrom {
+                subtree = Some(path);
             }
             if !config.allowed(rel, false) {
                 continue;
             }
-            let Some(rel) = relative_name(rel) else {
-                continue;
-            };
-            let key = Key::new(i, root.engine, &rel);
-            let record = match meta {
+            let key = Key::new(i, root.engine, &name);
+            match meta {
                 Ok(m) if m.is_file() && !is_link(&m) && safe_parents(path, &root.path) => {
-                    Some(load(config, &key, Stamp::from(&m), self.entries.get(&key)))
+                    scan.tasks.push((key, Stamp::from(&m)));
                 }
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Some(Entry {
-                    stamp: Stamp {
-                        len: 0,
-                        modified: None,
+                Err(e) if e.kind() != io::ErrorKind::NotFound => failed.push((
+                    key,
+                    Entry {
+                        stamp: Stamp {
+                            len: 0,
+                            modified: None,
+                        },
+                        contents: Contents::Failed,
                     },
-                    contents: Contents::Failed,
-                }),
-                _ => None,
-            };
-            if let Some(entry) = record {
-                self.entries.insert(key, entry);
-                changed = true;
-            } else {
-                changed |= self.entries.remove(&key).is_some();
+                )),
+                _ => removed.push(key),
             }
         }
+        let Some(loaded) = self.read(config, scan.tasks, true, progress) else {
+            return false;
+        };
+        let mut collect = reconcile || !failed.is_empty() || scan.errors > 0;
+        for key in removed {
+            collect |= self.entries.remove(&key).is_some();
+        }
+        let patched = (!collect).then(|| self.patch_documents(&loaded)).flatten();
+        self.entries.extend(loaded);
+        self.entries.extend(failed);
+        self.directories.extend(scan.directories);
+        self.walk_errors += scan.errors;
         if reconcile {
             self.scan(config, false, progress);
+        } else if let Some(changed) = patched {
+            return changed;
+        } else {
+            self.collect_documents();
         }
-        changed || reconcile
+        true
     }
 
-    pub fn documents(&self) -> (Vec<Arc<Document>>, Coverage) {
+    // None means membership or coverage may have changed. In that case
+    // collect_documents replaces the whole list once for the batch.
+    fn patch_documents(&mut self, loaded: &[(Key, Entry)]) -> Option<bool> {
+        let mut changed = false;
+        for (key, entry) in loaded {
+            let (Contents::Code(old, old_lossy), Contents::Code(doc, lossy)) =
+                (&self.entries.get(key)?.contents, &entry.contents)
+            else {
+                return None;
+            };
+            if old_lossy != lossy {
+                return None;
+            }
+            if !Arc::ptr_eq(old, doc) {
+                let i = self.docs.binary_search_by(|d| d.key.cmp(key)).ok()?;
+                self.docs[i] = Arc::clone(doc);
+                changed = true;
+            }
+        }
+        Some(changed)
+    }
+
+    pub fn documents(&self) -> (&[Arc<Document>], Coverage) {
+        (&self.docs, self.coverage)
+    }
+
+    fn collect_documents(&mut self) {
         let mut coverage = Coverage {
             unreadable: self.walk_errors,
             ..Coverage::default()
@@ -297,7 +428,8 @@ impl Catalog {
                 Contents::Failed => coverage.unreadable += 1,
             }
         }
-        (docs, coverage)
+        self.docs = docs;
+        self.coverage = coverage;
     }
 }
 
@@ -425,6 +557,79 @@ fn decode_legacy(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parent_notifications_do_not_rescan_siblings_or_other_roots() {
+        let game = tempdir().unwrap();
+        let engine = tempdir().unwrap();
+        let config = Config::new(vec![game.path().into()], vec![engine.path().into()]).unwrap();
+        let root = &config.roots[0].path;
+        let dir = root.join("Source");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("saved.cpp");
+        fs::write(&file, "before").unwrap();
+        let progress = Progress::default();
+        let mut catalog = Catalog::default();
+        catalog.scan(&config, false, &progress);
+
+        // Unannounced files act as sentinels for unnecessary walks.
+        fs::write(engine.path().join("other.h"), "unrelated").unwrap();
+        fs::write(dir.join("sibling.h"), "unrelated").unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "edited").unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let paths = BTreeMap::from([(dir.clone(), Change::Modified), (file, Change::Modified)]);
+        assert!(catalog.apply(&config, &paths, &progress));
+        assert_eq!(catalog.docs.len(), 1);
+        assert_eq!(&*catalog.docs[0].text, "edited");
+        assert!(!catalog.apply(&config, &paths, &progress));
+
+        // A structural event on the same directory must discover its files.
+        let paths = BTreeMap::from([(dir, Change::Structural)]);
+        assert!(catalog.apply(&config, &paths, &progress));
+        assert_eq!(catalog.docs.len(), 2);
+        assert!(catalog.docs.iter().all(|doc| doc.key.root == 0));
+    }
+
+    #[test]
+    fn directory_moves_cover_all_tiers_and_preserve_similar_prefixes() {
+        let tmp = tempdir().unwrap();
+        let config = Config::new(vec![tmp.path().into()], vec![]).unwrap();
+        let root = &config.roots[0].path;
+        let from = root.join("Game");
+        let to = root.join("Renamed");
+        fs::create_dir_all(from.join("Plugins/ThirdParty")).unwrap();
+        for name in ["a.h", "Plugins/b.h", "Plugins/ThirdParty/c.h"] {
+            fs::write(from.join(name), "code").unwrap();
+        }
+        fs::write(from.join("binary.h"), [0]).unwrap();
+        fs::create_dir(root.join("Game2")).unwrap();
+        fs::write(root.join("Game2/a.h"), "untouched").unwrap();
+        let progress = Progress::default();
+        let mut catalog = Catalog::default();
+        catalog.scan(&config, false, &progress);
+        fs::rename(&from, &to).unwrap();
+        fs::remove_file(to.join("binary.h")).unwrap();
+        let paths = BTreeMap::from([
+            (from, Change::Structural),
+            (to.clone(), Change::Structural),
+            (to.join("Plugins"), Change::Structural),
+            (to.join("a.h"), Change::Modified),
+        ]);
+        assert!(catalog.apply(&config, &paths, &progress));
+        let mut fresh = Catalog::default();
+        fresh.scan(&config, false, &progress);
+        assert!(catalog.entries.keys().eq(fresh.entries.keys()));
+        assert_eq!(catalog.directories, fresh.directories);
+        assert_eq!(catalog.coverage, fresh.coverage);
+        assert_eq!(catalog.docs.len(), 4);
+    }
 
     #[test]
     fn decodes_bom_and_distinguishes_binary_from_invalid_utf8() {

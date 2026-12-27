@@ -133,6 +133,31 @@ fn tracks_content_create_rename_delete_and_invalidates_old_pages() {
 }
 
 #[test]
+fn case_only_renames_keep_one_current_spelling() {
+    let root = tempdir().unwrap();
+    let before = root.path().join("Module");
+    let after = root.path().join("module");
+    fs::create_dir(&before).unwrap();
+    fs::write(before.join("File.cpp"), "CaseMarker").unwrap();
+    let svc = Service::start(Config::new(vec![root.path().into()], vec![]).unwrap()).unwrap();
+    svc.wait_ready(Duration::from_secs(5)).unwrap();
+    let paths = || {
+        svc.search(SearchRequest::new("CaseMarker"))
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<Vec<_>>()
+    };
+    fs::rename(&before, &after).unwrap();
+    until(|| paths().iter().any(|p| p == "module/File.cpp"));
+    assert_eq!(paths(), ["module/File.cpp"]);
+    fs::rename(after.join("File.cpp"), after.join("file.cpp")).unwrap();
+    until(|| paths().iter().any(|p| p == "module/file.cpp"));
+    assert_eq!(paths(), ["module/file.cpp"]);
+}
+
+#[test]
 fn reconciles_moved_directories_and_applies_exclusions_to_new_files() {
     let parent = tempdir().unwrap();
     let root = parent.path().join("game");

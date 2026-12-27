@@ -122,20 +122,56 @@ impl ShortTerms {
 }
 
 impl Segment {
-    fn build(docs: &[Arc<Document>]) -> Self {
+    fn build(docs: &[Arc<Document>], previous: Option<&Self>) -> Self {
         debug_assert!(!docs.is_empty());
         debug_assert!(docs.iter().all(|d| d.key.group() == docs[0].key.group()));
         debug_assert!(docs.len() <= MAX_FILES);
         let mut postings: FxHashMap<u32, Vec<u16>> = FxHashMap::default();
         let mut source_bytes = 0;
+        // File IDs are local to a segment and may shift on insert/delete.
+        // Matching Arc identity proves the document has not changed.
+        let mut remap = previous.map_or_else(Vec::new, |s| vec![u16::MAX; s.docs.len()]);
+        let mut reused = false;
         for (id, doc) in docs.iter().enumerate() {
             let id = id as u16;
             source_bytes += doc.text.len();
+            if let Some(old) = previous
+                && let Ok(i) = old.docs.binary_search_by(|d| d.key.cmp(&doc.key))
+                && Arc::ptr_eq(&old.docs[i], doc)
+            {
+                remap[i] = id;
+                reused = true;
+                continue;
+            }
             for tri in doc.text.as_bytes().windows(3) {
                 let files = postings.entry(trigram(tri)).or_default();
                 if files.last() != Some(&id) {
                     files.push(id);
                 }
+            }
+        }
+        if let Some(old) = previous.filter(|_| reused) {
+            for (&gram, ids) in &old.postings {
+                let mut kept = ids
+                    .iter()
+                    .map(|&id| remap[id as usize])
+                    .filter(|&id| id != u16::MAX)
+                    .peekable();
+                if kept.peek().is_none() {
+                    continue;
+                }
+                // Both streams are sorted and disjoint. Merge them without
+                // re-sorting long lists of common trigrams on every save.
+                let list = postings.entry(gram).or_default();
+                let added = std::mem::take(list);
+                list.reserve_exact(ids.len() + added.len());
+                for id in added {
+                    while let Some(next) = kept.next_if(|&next| next < id) {
+                        list.push(next);
+                    }
+                    list.push(id);
+                }
+                list.extend(kept);
             }
         }
         let mut posting_count = 0;
@@ -266,10 +302,14 @@ impl Iterator for Candidates<'_> {
 
 enum Plan<'a> {
     Keep(Arc<Segment>),
-    Build(&'a [Arc<Document>]),
+    Build(&'a [Arc<Document>], Option<&'a Segment>),
 }
 
-fn split<'a>(mut docs: &'a [Arc<Document>], plans: &mut Vec<Plan<'a>>, editing: bool) {
+fn split<'a>(
+    mut docs: &'a [Arc<Document>],
+    plans: &mut Vec<Plan<'a>>,
+    previous: Option<&'a Segment>,
+) {
     while !docs.is_empty() {
         let mut size = 0;
         let mut n = 0;
@@ -286,10 +326,14 @@ fn split<'a>(mut docs: &'a [Arc<Document>], plans: &mut Vec<Plan<'a>>, editing: 
         }
         // Leave room on both sides of an insertion. Always cutting at the
         // hard limit creates one tiny segment per edit near a full boundary.
-        if editing && n < docs.len() && n > 1 && docs[n].key.group() == docs[0].key.group() {
+        if previous.is_some()
+            && n < docs.len()
+            && n > 1
+            && docs[n].key.group() == docs[0].key.group()
+        {
             n = n.div_ceil(2);
         }
-        plans.push(Plan::Build(&docs[..n]));
+        plans.push(Plan::Build(&docs[..n], previous));
         docs = &docs[n..];
     }
 }
@@ -340,11 +384,11 @@ impl Snapshot {
                 {
                     plans.push(Plan::Keep(Arc::clone(segment)));
                 } else {
-                    split(batch, &mut plans, true);
+                    split(batch, &mut plans, Some(segment));
                 }
             }
         }
-        split(rest, &mut plans, false);
+        split(rest, &mut plans, None);
         if let Some(old) = previous
             && old.stats.coverage == coverage
             && old.stats.watching == watching
@@ -363,7 +407,7 @@ impl Snapshot {
                 }
                 let segment = match p {
                     Plan::Keep(segment) => segment,
-                    Plan::Build(batch) => Arc::new(Segment::build(batch)),
+                    Plan::Build(batch, old) => Arc::new(Segment::build(batch, old)),
                 };
                 progress.indexed(segment.docs.len());
                 Some(segment)
@@ -407,14 +451,55 @@ mod tests {
         })
     }
 
+    fn assert_matches_rebuild(segment: &Segment) {
+        let fresh = Segment::build(&segment.docs, None);
+        assert_eq!(segment.postings, fresh.postings);
+        assert_eq!(segment.posting_count, fresh.posting_count);
+        assert_eq!(segment.source_bytes, fresh.source_bytes);
+        assert_eq!(segment.path_order, fresh.path_order);
+        assert_eq!(segment.short.bytes, fresh.short.bytes);
+        assert_eq!(segment.short.pairs, fresh.short.pairs);
+    }
+
+    #[test]
+    fn remapped_postings_match_rebuild_across_mixed_edits() {
+        let files = [
+            doc("a.h", "only_removed"),
+            doc("b.h", "shared shared"),
+            doc("c.h", "old_text"),
+            doc("d.h", "SHARED 测试"),
+            doc("e.h", "~?"),
+            doc("f.h", "shared"),
+        ];
+        let old = build(&files, None).unwrap();
+        let edited = [
+            doc("A.h", "Shared"),
+            doc("B.h", "新"),
+            Arc::clone(&files[1]),
+            doc("c.h", "shared 测试"),
+            Arc::clone(&files[3]),
+            doc("e.h", "$"),
+            Arc::clone(&files[5]),
+            doc("g.h", "shared"),
+        ];
+        let next = build(&edited, Some(&old)).unwrap();
+        assert_matches_rebuild(&next.segments[0]);
+        assert_matches_rebuild(&old.segments[0]);
+        let after_delete = build(&edited[2..5], Some(&next)).unwrap();
+        assert_matches_rebuild(&after_delete.segments[0]);
+    }
+
     #[test]
     fn folded_paths_preserve_raw_document_order_across_case_collisions() {
-        let seg = Segment::build(&[
-            doc("Actor.h", "first"),
-            doc("Z.h", "unrelated"),
-            doc("actor.h", "second"),
-            doc("É.h", "non-ascii"),
-        ]);
+        let seg = Segment::build(
+            &[
+                doc("Actor.h", "first"),
+                doc("Z.h", "unrelated"),
+                doc("actor.h", "second"),
+                doc("É.h", "non-ascii"),
+            ],
+            None,
+        );
         assert_eq!(seg.path_ids("actor.h"), &[0, 2]);
         assert_eq!(seg.path_ids("z.h"), &[1]);
         assert!(seg.path_ids("é.h").is_empty());
@@ -428,7 +513,7 @@ mod tests {
             doc("b.cpp", "tick"),
             doc("c.cpp", "not here"),
         ];
-        let segment = Segment::build(&files);
+        let segment = Segment::build(&files, None);
         assert_eq!(
             segment
                 .candidates(&Filter::new("Tick"), 0)
@@ -447,12 +532,15 @@ mod tests {
 
     #[test]
     fn short_filter_includes_file_edges_and_tiny_files() {
-        let seg = Segment::build(&[
-            doc("1.h", "ABC"),
-            doc("2.h", "ZY"),
-            doc("3.h", "$"),
-            doc("4.h", "é"),
-        ]);
+        let seg = Segment::build(
+            &[
+                doc("1.h", "ABC"),
+                doc("2.h", "ZY"),
+                doc("3.h", "$"),
+                doc("4.h", "é"),
+            ],
+            None,
+        );
         for term in ["a", "B", "c", "ab", "BC", "zy", "y", "$", "é"] {
             assert_eq!(seg.candidates(&Filter::new(term), 0).count(), 4);
         }
@@ -481,6 +569,9 @@ mod tests {
         assert!(build(&files, Some(&old)).is_none());
         files.insert(0, doc("a.cpp", "new"));
         let new = build(&files, Some(&old)).unwrap();
+        for segment in &new.segments {
+            assert_matches_rebuild(segment);
+        }
         assert!(Arc::ptr_eq(
             old.segments.last().unwrap(),
             new.segments.last().unwrap()

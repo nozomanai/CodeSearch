@@ -325,14 +325,13 @@ fn writer(
         let (docs, coverage) = catalog.documents();
         let next = pool.install(|| {
             Snapshot::build(
-                &docs,
+                docs,
                 coverage,
                 events.is_some(),
                 previous.as_deref(),
                 progress,
             )
         });
-        drop(docs);
         if progress.stopped() {
             return;
         }
