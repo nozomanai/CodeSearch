@@ -53,6 +53,20 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 关闭窗口通常会将服务留在系统托盘。更新程序时，请先通过服务菜单或托盘菜单「退出 CodeSearch」，再打开新版本。
 
+### Codex 连接桌面面板
+
+在面板的「MCP 连接」页选择「Codex TOML」，点击「复制配置」，将条目合入 Codex 配置。已配置 `connect desktop` 的客户端可以沿用原参数。以下路径是示例，请使用实际安装位置。
+
+~~~toml
+[mcp_servers.codesearch]
+command = "D:/PROJECT/Rust/CodeSearch/bin/CodeSearchPanel.exe"
+args = ["connect", "desktop"]
+~~~
+
+**Codex 和面板可以按任意顺序启动。** 面板未运行时，桥接进程仍能完成 MCP 握手并列出工具，不会自动打开面板或另建索引。此时调用工具会返回 `unavailable`。打开面板后，在原会话中再次调用工具即可。遇到 `indexing` 时，按返回的 `retryAfterMs` 等待后再试。
+
+从托盘退出面板后，桥接进程仍会保留。重新打开面板，下次列出工具或调用工具时会自动重连。中断的查询需要重新发起。若旧版桥接已经退出或仍在运行，更新后需要让客户端重新启动一次该 MCP 进程，才能使用新行为。
+
 ### 直接连接命令行服务
 
 当前工作区的可执行文件是 `bin\codesearch.exe`。示例使用本机的 Lyra 和 UE 源码目录，换项目时只需改根目录。单个客户端可直接使用下面的配置。
@@ -81,13 +95,13 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 ### 多个 AI 会话共享索引
 
-在 Windows 上先打开一个 PowerShell 窗口，在此项目根目录运行以下命令，保持窗口开启。
+如果使用命令行管理共享索引，在 Windows PowerShell 中从项目根目录运行以下命令，保持窗口开启。
 
 ~~~powershell
 .\bin\codesearch.exe host ue --project-root D:\PROJECT\UE\LyraStarterGame --engine-root D:\PROJECT\ue_index
 ~~~
 
-看到 `ready in` 后，客户端使用共享配置。可执行文件相同，参数改为 `["connect", "ue"]`。每个客户端仍走 stdio，桥接进程通过本机 Windows 命名管道接入同一份索引。客户端关闭后索引保留，按 Ctrl+C 结束 `host` 才会释放。换项目需调整 `host` 的参数并重启。最多同时连接 8 个客户端。
+客户端使用共享配置，可执行文件相同，参数改为 `["connect", "ue"]`。`host` 可以晚于客户端启动，看到 `ready in` 后即可检索。每个客户端仍走 stdio，桥接进程通过本机 Windows 命名管道接入同一份索引。客户端关闭后索引保留，按 Ctrl+C 结束 `host` 才会释放。换项目需调整 `host` 的参数并重启。最多同时连接 8 个客户端。
 
 本机[共享模式实测](research/mcp-shared-results.json)中，主进程建库 4.56 秒，就绪时工作集约 1.78 GiB。此时启动一个新桥接进程到完成 MCP 握手约 15.5 毫秒，该进程工作集约 11.2 MiB。工作集包含可共享内存，不能直接作为新增的物理内存占用。
 

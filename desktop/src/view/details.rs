@@ -178,9 +178,9 @@ impl Scene<'_, '_> {
         self.c.fill(rect(xx, rule_y, ww, 1.), 0., LINE);
         self.c.text(rect(xx, rule_y + 11., ww, 30.), "连接说明", Bold(14), INK, Left);
         for (i, line) in [
-            "客户端共享面板中的索引。",
+            "客户端可先于面板启动。",
             "关闭窗口后仍可继续检索。",
-            "退出程序会断开所有连接。",
+            "重开面板后，下次调用自动重连。",
             "仅在可信电脑上共享源码。",
         ].into_iter().enumerate() {
             let y = rule_y + 43. + i as f32 * if compact { 23. } else { 30. };

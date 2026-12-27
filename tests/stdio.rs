@@ -117,6 +117,73 @@ impl Client {
 
 #[cfg(windows)]
 #[test]
+fn windows_bridge_handles_a_partial_reply_and_cancel_on_disconnect() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt},
+        net::windows::named_pipe::ServerOptions,
+        runtime::Builder,
+        time::timeout,
+    };
+
+    let name = format!("interrupted-{}", std::process::id());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["connect", &name]);
+    let mut client = Client::spawn(cmd, None);
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                      "io.modelcontextprotocol/clientCapabilities":{}});
+    for method in ["server/discover", "tools/list"] {
+        client.write(json!({"jsonrpc":"2.0","id":method,"method":method,"params":{"_meta":meta}}));
+        let reply = client.read();
+        assert_eq!(reply["id"], method);
+        assert_eq!(reply["result"]["ttlMs"], 0);
+        assert_eq!(reply["result"]["resultType"], "complete");
+    }
+
+    // Simulate a host that receives concurrent requests but exits mid-response.
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(format!(r"\\.\pipe\CodeSearch-v1-{name}"))
+            .unwrap();
+        for id in ["cancelled", "interrupted"] {
+            client.write(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"_meta":meta,"name":"search_source","arguments":{"query":"needle"}}}));
+        }
+        client.write(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                            "params":{"requestId":"cancelled"}}));
+        timeout(Duration::from_secs(5), async {
+            server.connect().await.unwrap();
+            let mut lines = tokio::io::BufReader::new(&mut server).lines();
+            for method in ["tools/call", "tools/call", "notifications/cancelled"] {
+                let line = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["method"],
+                    method
+                );
+            }
+            server
+                .write_all(br#"{"jsonrpc":"2.0","id":"interrupted","result":"#)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    });
+    // Release the outstanding Windows I/O handles before waiting for EOF.
+    drop(rt);
+    let reply = client.read();
+    assert_eq!(reply["id"], "interrupted");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(reply["result"]["resultType"], "complete");
+    assert_eq!(content(&reply)["error"], "unavailable");
+    client.write(json!({"jsonrpc":"2.0","method":"ping","id":3}));
+    assert_eq!(client.read()["id"], 3);
+    client.close();
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("Source.cpp");
@@ -211,7 +278,18 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         content(&b.call(json!(13), json!({"query":"original"})))["returnedMatches"],
         0
     );
+    for id in 20..40 {
+        b.write(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"search_source","arguments":{"query":"replacement"}}}));
+    }
     b.close();
+    let mut ids = HashSet::new();
+    for _ in 20..40 {
+        let reply = b.read();
+        assert!(ids.insert(reply["id"].as_u64().unwrap()));
+        assert_eq!(content(&reply)["returnedMatches"], 1);
+    }
+    assert_eq!(ids, (20..40).collect());
 }
 
 impl Drop for Client {

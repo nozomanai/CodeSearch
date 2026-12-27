@@ -53,9 +53,19 @@ impl<W: Write> Connection<W> {
         stream.flush()
     }
 
-    fn handle(&self, action: Action, tx: &Sender<Job>) -> io::Result<()> {
+    fn handle(
+        &self,
+        action: Action,
+        tx: &Sender<Job>,
+        current: impl FnOnce() -> Option<Arc<Service>>,
+    ) -> io::Result<()> {
         match action {
             Action::Reply(value) => self.send(&value),
+            Action::List { id, modern } => self.send(&protocol::tools_list(
+                &id,
+                modern,
+                current().as_deref().map_or(&[], Service::roots),
+            )),
             Action::Ignore => Ok(()),
             Action::Cancel(id) => {
                 if let Some(cancelled) = self.pending.lock().expect("requests lock").get(&id) {
@@ -143,6 +153,38 @@ pub fn serve(service: Arc<Service>) -> io::Result<()> {
     })
 }
 
+/// Leave the original frame in `bytes` so a bridge can forward it verbatim.
+fn read_action(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<Action>> {
+    loop {
+        bytes.clear();
+        if input
+            .by_ref()
+            .take((MAX_FRAME + 1) as u64)
+            .read_until(b'\n', bytes)?
+            == 0
+        {
+            return Ok(None);
+        }
+        if bytes.len() > MAX_FRAME {
+            if bytes.last() != Some(&b'\n') {
+                input.skip_until(b'\n')?;
+            }
+            return Ok(Some(Action::Reply(error(
+                &Value::Null,
+                -32600,
+                "Message exceeds 1 MiB",
+            ))));
+        }
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        return Ok(Some(match serde_json::from_slice(bytes) {
+            Ok(value) => protocol::dispatch(value),
+            Err(_) => Action::Reply(error(&Value::Null, -32700, "Parse error")),
+        }));
+    }
+}
+
 fn run(
     mut input: impl BufRead,
     output: impl Write + Send,
@@ -166,33 +208,8 @@ fn run(
         // Drop the sender on every path, including a broken output pipe.
         let tx = tx;
         let mut bytes = Vec::with_capacity(4096);
-        loop {
-            bytes.clear();
-            if input
-                .by_ref()
-                .take((MAX_FRAME + 1) as u64)
-                .read_until(b'\n', &mut bytes)?
-                == 0
-            {
-                break;
-            }
-            if bytes.len() > MAX_FRAME {
-                if bytes.last() != Some(&b'\n') {
-                    input.skip_until(b'\n')?;
-                }
-                connection.send(&error(&Value::Null, -32600, "Message exceeds 1 MiB"))?;
-                continue;
-            }
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let action = match serde_json::from_slice(&bytes) {
-                Ok(value) => {
-                    protocol::dispatch(value, current().as_deref().map_or(&[], Service::roots))
-                }
-                Err(_) => Action::Reply(error(&Value::Null, -32700, "Parse error")),
-            };
-            connection.handle(action, &tx)?;
+        while let Some(action) = read_action(&mut input, &mut bytes)? {
+            connection.handle(action, &tx, &current)?;
         }
         Ok(())
     })
@@ -268,24 +285,21 @@ mod tests {
             ),
         ] {
             let call = |id: u64| {
-                protocol::dispatch(
-                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-                       "params":{"name":name,"arguments":args}}),
-                    service.roots(),
-                )
+                protocol::dispatch(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                       "params":{"name":name,"arguments":args}}))
             };
             let conn = Connection {
                 output: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashMap::new()),
             };
             let (tx, rx) = bounded(1);
-            conn.handle(call(7), &tx).unwrap();
-            conn.handle(Action::Cancel(json!(7)), &tx).unwrap();
+            conn.handle(call(7), &tx, || None).unwrap();
+            conn.handle(Action::Cancel(json!(7)), &tx, || None).unwrap();
             conn.execute(Some(&service), rx.recv().unwrap()).unwrap();
             assert!(conn.output.lock().unwrap().is_empty());
             assert!(conn.pending.lock().unwrap().is_empty());
 
-            conn.handle(call(8), &tx).unwrap();
+            conn.handle(call(8), &tx, || None).unwrap();
             let mut job = rx.recv().unwrap();
             job.deadline = Instant::now();
             conn.execute(Some(&service), job).unwrap();
@@ -306,7 +320,7 @@ mod tests {
         };
         let (tx, rx) = bounded(1);
         for id in [9, 9, 10] {
-            conn.handle(request(id), &tx).unwrap();
+            conn.handle(request(id), &tx, || None).unwrap();
         }
         let output = conn.output.lock().unwrap();
         let responses: Vec<_> = serde_json::Deserializer::from_slice(&output)

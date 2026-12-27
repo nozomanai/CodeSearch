@@ -13,11 +13,8 @@ use std::{
 };
 
 #[test]
-fn existing_panel_bridge_follows_edited_roots_and_releases_old_services() {
+fn panel_bridge_survives_late_start_restart_and_root_changes() {
     let name = format!("panel-test-{}", std::process::id());
-    let host = LocalHost::bind(&name).unwrap();
-    assert!(host.is_running());
-    assert!(LocalHost::bind(&name).is_err());
     let mut bridge = Command::new(env!("CARGO_BIN_EXE_codesearch-panel"))
         .args(["connect", &name]).stdin(Stdio::piped()).stdout(Stdio::piped())
         .spawn().unwrap();
@@ -37,15 +34,32 @@ fn existing_panel_bridge_follows_edited_roots_and_releases_old_services() {
         let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(reply["id"], 9);
         let result = &reply["result"];
-        if method == "tools/list" {
-            result["tools"][0]["inputSchema"]["properties"]["root"]["enum"].clone()
-        } else {
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        match method {
+            "tools/list" => {
+                assert_eq!(result["tools"].as_array().unwrap().len(), 5);
+                result["tools"][0]["inputSchema"]["properties"]["root"]["enum"].clone()
+            }
+            "tools/call" => serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            _ => result.clone(),
         }
     };
+    // Codex can finish discovery long before the UI creates its pipe.
+    assert_eq!(rpc("initialize")["serverInfo"]["name"], "codesearch");
+    assert_eq!(rpc("tools/list"), Value::Null);
+    assert_eq!(rpc("tools/call")["error"], "unavailable");
+    assert_eq!(rpc("ping"), json!({}));
+
+    let host = LocalHost::bind(&name).unwrap();
+    assert!(host.is_running());
+    assert!(LocalHost::bind(&name).is_err());
     assert_eq!(rpc("tools/list"), Value::Null);
     assert_eq!(rpc("tools/call")["error"], "unavailable");
     assert_eq!(host.clients(), 1);
+    drop(host);
+    assert_eq!(rpc("tools/call")["error"], "unavailable");
+    assert_eq!(rpc("tools/list"), Value::Null);
+
+    let host = LocalHost::bind(&name).unwrap();
     let root = tempfile::tempdir().unwrap();
     for (name, body, expected) in [("Project", "SharedMarker", 1), ("引擎", "other", 0)] {
         let path = root.path().join(name);
@@ -55,8 +69,9 @@ fn existing_panel_bridge_follows_edited_roots_and_releases_old_services() {
         service.wait_ready(Duration::from_secs(5)).unwrap();
         let weak = Arc::downgrade(&service);
         host.set_service(Some(service.clone()));
-        assert_eq!(rpc("tools/list"), json!([name]));
+        // A cached offline schema must allow the first search without a fresh handshake.
         assert_eq!(rpc("tools/call")["returnedMatches"], expected);
+        assert_eq!(rpc("tools/list"), json!([name]));
         host.set_service(None);
         service.shutdown();
         drop(service);

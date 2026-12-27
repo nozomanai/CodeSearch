@@ -68,7 +68,11 @@ MCP stdio / 本机管道 → 参数与队列 ┬ search_source → 过滤候选 
 
 ## MCP 和故障处理
 
-默认使用 [MCP stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)，每行一条 UTF-8 JSON-RPC 消息。保留 [initialize 握手](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)，也支持带版本元数据的 [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)。不启动 HTTP 服务。共享模式的 `connect` 只转发字节，`host` 统一持有索引。管道内部用原始 NUL 标识输入结束，便于处理完未返回的请求。
+默认使用 [MCP stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)，每行一条 UTF-8 JSON-RPC 消息。保留 [initialize 握手](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)，也支持带版本元数据的 [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)。不启动 HTTP 服务。
+
+共享模式下，面板或 `host` 持有索引。[桥接进程](../src/mcp/shared/bridge.rs) 在本地完成握手和 `ping`，收到 `tools/list` 或 `tools/call` 时按需接入并复用一条命名管道。离线时工具列表保留全部工具，`root` 使用字符串类型，避免缓存空枚举。上线后重新请求列表可获得当前根目录。空闲时无需轮询。
+
+管道断开不会关闭 stdio。桥接按请求编号匹配完整响应，丢弃残缺帧，未完成的工具调用返回 `unavailable`，已取消的调用不再响应。下次请求重新尝试连接，不跨索引重放请求。客户端关闭 stdin 后，桥接向管道写入原始 NUL 标识输入结束，最多等待 5 秒收完响应。
 
 每个会话最多 3 个并发查询、32 个排队任务。单条入站消息上限 1 MiB。队列满时明确报错。查询从入队起有 750 毫秒协作式时间预算，首次建库最多等待 250 毫秒。预算在可中断点检查，不能保证任意机器上的绝对墙钟延迟。客户端取消时停止后续工作并抑制该请求的响应。关闭 stdin 会处理完队列后结束，不等待尚未完成的首次全库构建。
 

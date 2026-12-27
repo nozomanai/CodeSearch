@@ -1,16 +1,17 @@
-//! Optional local fan-in for Windows. The host owns one Service. Each bridge
-//! only copies stdin/stdout and has no access to the catalog or index config.
+//! Optional local fan-in for Windows. Only the host owns the index.
+mod bridge;
+pub use bridge::connect;
+
 use crate::{Config, Service};
 use anyhow::{Context, Result, ensure};
 use std::{
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read},
     sync::{Arc, Mutex},
-    thread,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
@@ -114,15 +115,7 @@ impl LocalHost {
         ensure!(bytes.len() < super::MAX_FRAME, "request exceeds 1 MiB");
         bytes.push(b'\n');
         let exchange = async {
-            let mut pipe = loop {
-                match ClientOptions::new().open(&self.addr) {
-                    Ok(pipe) => break pipe,
-                    Err(e) if e.raw_os_error() == Some(231) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            };
+            let mut pipe = open_pipe(&self.addr).await?;
             pipe.write_all(&bytes).await?;
             let mut reply = Vec::new();
             tokio::io::BufReader::new(pipe)
@@ -227,41 +220,14 @@ impl<R: Read> Read for FramedInput<R> {
     }
 }
 
-pub fn connect(name: &str) -> Result<()> {
-    let addr = address(name)?;
-    let rt = runtime()?;
-    let pipe = {
-        let _guard = rt.enter();
-        let mut attempts = 0;
-        loop {
-            match ClientOptions::new().open(&addr) {
-                Ok(pipe) => break pipe,
-                Err(e) if e.raw_os_error() == Some(231) && attempts < 25 => {
-                    // ERROR_PIPE_BUSY during simultaneous client startup.
-                    attempts += 1;
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("start 'codesearch host {name}' first"));
-                }
+async fn open_pipe(addr: &str) -> io::Result<NamedPipeClient> {
+    loop {
+        match ClientOptions::new().open(addr) {
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY during simultaneous client startup.
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            result => return result,
         }
-    };
-    let (rx, tx) = tokio::io::split(pipe);
-    let mut writer = SyncIoBridge::new_with_handle(tx, rt.handle().clone());
-    let mut reader = SyncIoBridge::new_with_handle(rx, rt.handle().clone());
-    // Do not block on stdin if the host exits first.
-    thread::Builder::new()
-        .name("codesearch-stdin".into())
-        .spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut writer);
-            let _ = writer.write_all(&[0]);
-            let _ = writer.flush();
-        })?;
-    let mut out = io::stdout().lock();
-    match io::copy(&mut reader, &mut out) {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => return Err(e.into()),
-        _ => out.flush()?,
     }
-    Ok(())
 }

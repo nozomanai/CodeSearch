@@ -23,7 +23,14 @@ fn versions() -> Vec<&'static str> {
 }
 
 fn definitions(roots: &[Root]) -> Value {
-    let names: Vec<_> = roots.iter().map(|r| &r.name).collect();
+    // Clients can cache the schema while the panel is offline or idle.
+    // Omit the enum until the host can supply actual root names.
+    let mut root = json!({"type":"string"});
+    if !roots.is_empty() {
+        root["enum"] = json!(roots.iter().map(|r| &r.name).collect::<Vec<_>>());
+    }
+    let mut search_root = root.clone();
+    search_root["description"] = json!("Optional root name. Omit to search all.");
     let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
     let search = json!({
         "name": SEARCH,
@@ -42,7 +49,7 @@ fn definitions(roots: &[Root]) -> Value {
                     "description":"Set false for ASCII case-insensitive matching."},
                 "wholeWord":{"type":"boolean","default":false,
                     "description":"Both boundaries must be outside [a-zA-Z0-9_]. Underscore is part of a word."},
-                "root":{"type":"string","enum":names,"description":"Optional root name. Omit to search all."},
+                "root":search_root,
                 "file":{"type":"string","maxLength":search::MAX_PATH,
                     "description":"Exact root-relative path. Cannot combine with filePattern. Even with zero hits, scopeStatus reports indexed (one file), not_in_index (none in this snapshot) or ambiguous (multiple files searched)."},
                 "filePattern":{"type":"string","maxLength":search::MAX_PATH,
@@ -71,7 +78,7 @@ fn definitions(roots: &[Root]) -> Value {
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["root","file","startLine","endLine"],
             "properties":{
-                "root":{"type":"string","enum":names},
+                "root":root,
                 "file":{"type":"string","minLength":1,"maxLength":search::MAX_PATH},
                 "startLine":{"type":"integer","minimum":1},
                 "endLine":{"type":"integer","minimum":1},
@@ -88,7 +95,7 @@ fn definitions(roots: &[Root]) -> Value {
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["root","ranges"],
             "properties":{
-                "root":{"type":"string","enum":names},
+                "root":root,
                 "ranges":{
                     "type":"array","minItems":1,"maxItems":search::read::ranges::MAX_RANGES,
                     "items":{
@@ -112,7 +119,7 @@ fn definitions(roots: &[Root]) -> Value {
         "annotations": annotations,
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["root"],
-            "properties":{"root":{"type":"string","enum":names}}
+            "properties":{"root":root}
         }
     });
     let files = json!({
@@ -122,7 +129,7 @@ fn definitions(roots: &[Root]) -> Value {
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["root"],
             "properties":{
-                "root":{"type":"string","enum":names},
+                "root":root,
                 "filePattern":{"type":"string","minLength":1,"maxLength":search::MAX_PATH,
                     "description":"Same glob as search_source. Ignores ASCII case and accepts either slash."},
                 "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
@@ -131,14 +138,7 @@ fn definitions(roots: &[Root]) -> Value {
             }
         }
     });
-    let mut tools = vec![search, read, ranges, info, files];
-    if roots.is_empty() {
-        // An idle desktop owner still accepts handshakes. Empty enums are invalid.
-        for tool in &mut tools {
-            tool["inputSchema"]["properties"]["root"] = json!({"type":"string"});
-        }
-    }
-    Value::Array(tools)
+    Value::Array(vec![search, read, ranges, info, files])
 }
 
 pub(super) enum Request {
@@ -159,6 +159,7 @@ pub(super) enum Action {
     Ignore,
     Cancel(Value),
     Reply(Value),
+    List { id: Value, modern: bool },
     Call(Call),
 }
 
@@ -202,7 +203,20 @@ pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
     tool_result(id, modern, body.to_string(), true)
 }
 
-pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
+fn discovery(id: &Value, modern: bool, mut data: Value) -> Value {
+    if modern {
+        // The desktop host can switch roots while a client is connected.
+        data["ttlMs"] = json!(0);
+        data["cacheScope"] = json!("private");
+    }
+    result(id, modern, data)
+}
+
+pub(super) fn tools_list(id: &Value, modern: bool, roots: &[Root]) -> Value {
+    discovery(id, modern, json!({"tools":definitions(roots)}))
+}
+
+pub(super) fn dispatch(mut input: Value) -> Action {
     let Some(method) = input.get("method").and_then(Value::as_str) else {
         return Action::Reply(error(&Value::Null, -32600, "Invalid request"));
     };
@@ -239,7 +253,7 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
             return Action::Reply(error(&id, -32602, "Missing client capabilities"));
         }
     }
-    let mut data = match method {
+    let data = match method {
         "initialize" if !modern => {
             let version = params["protocolVersion"]
                 .as_str()
@@ -247,9 +261,15 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
                 .unwrap_or(LEGACY[0]);
             json!({"serverInfo":server_info(),"protocolVersion":version,"capabilities":{"tools":{}}})
         }
-        "server/discover" => json!({"supportedVersions":versions(),"capabilities":{"tools":{}}}),
+        "server/discover" => {
+            return Action::Reply(discovery(
+                &id,
+                modern,
+                json!({"supportedVersions":versions(),"capabilities":{"tools":{}}}),
+            ));
+        }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":definitions(roots)}),
+        "tools/list" => return Action::List { id, modern },
         "tools/call" => {
             let args = input["params"]["arguments"].take();
             let parsed = match input["params"]["name"].as_str() {
@@ -338,10 +358,5 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
         "prompts/list" if !modern => json!({"prompts":[]}),
         _ => return Action::Reply(error(&id, -32601, "Method not found")),
     };
-    if modern && matches!(method, "server/discover" | "tools/list") {
-        // The desktop host can switch roots while a client is connected.
-        data["ttlMs"] = json!(0);
-        data["cacheScope"] = json!("private");
-    }
     Action::Reply(result(&id, modern, data))
 }

@@ -62,7 +62,7 @@ enum Command {
     /// Own a shared index on a local Windows named pipe. Run in the foreground.
     #[cfg(windows)]
     Host { name: String },
-    /// Relay MCP stdio to an already running local host, without building an index.
+    /// Serve MCP stdio and connect to a local index host on demand.
     #[cfg(windows)]
     Connect { name: String },
     /// Build an in-memory index once, print statistics and exit.
