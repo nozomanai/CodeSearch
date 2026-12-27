@@ -1,5 +1,6 @@
 //! Manual tests use the same named pipe, JSON-RPC dispatcher and index as MCP clients.
 mod highlight;
+mod json_style;
 pub mod results;
 
 use anyhow::{Context, Result};
@@ -161,6 +162,7 @@ pub struct Probe {
     pub form: Form,
     pub output: Output,
     pub report: Option<Report>,
+    pub payload_only: bool,
     previous: Vec<String>,
     pending: Option<Receiver<Report>>,
 }
@@ -174,15 +176,20 @@ impl Probe {
         self.previous.len() + 1
     }
 
-    pub fn text(&self) -> &str {
-        let Some(report) = &self.report else {
-            return "";
-        };
-        match self.output {
+    pub fn document(&self) -> Option<&Document> {
+        let report = self.report.as_ref()?;
+        Some(match self.output {
             Output::Result => &report.body,
-            Output::Response => &report.response,
             Output::Request => &report.request,
-        }
+            Output::Response if self.payload_only => {
+                report.payload.as_ref().unwrap_or(&report.response)
+            }
+            Output::Response => &report.response,
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        self.document().map_or("", |doc| &doc.text)
     }
 
     /// A cursor belongs to one exact set of arguments and one index. Dropping
@@ -272,6 +279,21 @@ impl Probe {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Document {
+    pub text: String,
+    pub layout: Option<Arc<results::Layout>>,
+}
+
+impl Document {
+    // Compute ranges once on the probe thread, including for large tools/list replies.
+    fn json(value: &impl serde::Serialize) -> Self {
+        let text = pretty(value);
+        let layout = Some(Arc::new(json_style::layout(&text)));
+        Self { text, layout }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub title: String,
@@ -279,21 +301,26 @@ pub struct Report {
     pub elapsed: Option<Duration>,
     pub next: Option<String>,
     pub generation: Option<u64>,
-    pub layout: Option<Arc<results::Layout>>,
-    body: String,
-    request: String,
-    response: String,
+    body: Document,
+    request: Document,
+    response: Document,
+    pub payload: Option<Document>,
 }
 
-fn pretty(value: &Value) -> String {
-    format!("{value:#}").replace('\n', "\r\n")
+fn pretty(value: &impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(value)
+        .expect("serializing a JSON value or search page")
+        .replace('\n', "\r\n")
 }
 
 impl Report {
     fn error(title: &str, body: String) -> Self {
         Self {
             title: title.into(),
-            body,
+            body: Document {
+                text: body,
+                layout: None,
+            },
             failed: true,
             ..Default::default()
         }
@@ -312,26 +339,31 @@ impl Report {
             Ok(reply) => {
                 let mut report = Self::decode(&request, &reply)
                     .unwrap_or_else(|e| Self::error("响应解析失败", format!("{e:#}")));
-                report.response = pretty(&reply);
+                report.response = Document::json(&reply);
                 report
             }
             Err(e) => Self::error("MCP 连接失败", format!("{e:#}")),
         };
-        report.request = pretty(&request);
+        report.request = Document::json(&request);
         report.elapsed = Some(elapsed);
         report
     }
 
     fn decode(request: &Value, reply: &Value) -> Result<Self> {
         if let Some(error) = reply.get("error") {
-            return Ok(Self::error("JSON-RPC 错误", pretty(error)));
+            return Ok(Self {
+                title: "JSON-RPC 错误".into(),
+                failed: true,
+                body: Document::json(error),
+                ..Default::default()
+            });
         }
         let result = reply.get("result").context("缺少 result")?;
         let method = request["method"].as_str().unwrap_or_default();
         if method != "tools/call" {
             return Ok(Self {
                 title: format!("{method} 成功"),
-                body: pretty(result),
+                body: Document::json(result),
                 ..Default::default()
             });
         }
@@ -339,8 +371,9 @@ impl Report {
             .as_str()
             .context("缺少工具返回文本")?;
         if result["isError"] == true {
-            let error: Value = serde_json::from_str(text)?;
-            let title = match error["error"].as_str() {
+            let value: Value = serde_json::from_str(text)?;
+            let payload = Document::json(&value);
+            let title = match value["error"].as_str() {
                 Some("indexing") => "正在索引，请稍后重试",
                 Some("unavailable") => "索引不可用，请在索引管理中检查目录或启动索引",
                 Some("invalid_cursor") => "游标失效，请清空游标后重新搜索",
@@ -348,11 +381,21 @@ impl Report {
                 Some("timeout") => "搜索超时，请缩小范围",
                 _ => "搜索失败",
             };
-            return Ok(Self::error(title, pretty(&error)));
+            return Ok(Self {
+                title: title.into(),
+                failed: true,
+                body: payload.clone(),
+                payload: Some(payload),
+                ..Default::default()
+            });
         }
+        // Preserve the tool's field order (root and path precede long hit lists).
         let page: Page = serde_json::from_str(text)?;
+        let payload = Document::json(&page);
         let args = serde_json::from_value(request["params"]["arguments"].clone())?;
-        Ok(results::report(page, &args))
+        let mut report = results::report(page, &args);
+        report.payload = Some(payload);
+        Ok(report)
     }
 }
 
@@ -371,8 +414,8 @@ mod tests {
             probe.poll();
         }
         let report = probe.report.as_ref().unwrap();
-        assert!(!report.response.is_empty(), "{}", report.body);
-        serde_json::from_str(&report.response).unwrap()
+        assert!(!report.response.text.is_empty(), "{}", report.body.text);
+        serde_json::from_str(&report.response.text).unwrap()
     }
 
     #[test]
@@ -442,7 +485,16 @@ mod tests {
             cursor
         );
         p.output = Output::Response;
-        assert!(p.text().contains("returnedMatches"));
+        let full = p.text().to_owned();
+        let response: Value = serde_json::from_str(&full).unwrap();
+        let payload: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        p.payload_only = true;
+        assert_eq!(serde_json::from_str::<Value>(p.text()).unwrap(), payload);
+        assert_eq!(payload["files"][0]["path"], "角色.cpp");
+        p.payload_only = false;
+        assert_eq!(p.text(), full);
         call(&mut p, &host, Call::Previous);
         assert_eq!(p.page(), 1);
         assert_eq!(p.text(), first);
@@ -471,11 +523,17 @@ mod tests {
     #[test]
     fn protocol_tests_work_without_an_index_and_search_returns_a_tool_error() {
         let host = Arc::new(LocalHost::bind(&format!("probe-rpc-{}", process::id())).unwrap());
-        let mut p = Probe::default();
+        let mut p = Probe {
+            payload_only: true,
+            ..Default::default()
+        };
         for &(method, _) in METHODS {
             let reply = call(&mut p, &host, Call::Protocol(method));
             assert!(reply["result"].is_object(), "{method}: {reply}");
             assert!(!p.report.as_ref().unwrap().failed);
+            assert!(p.report.as_ref().unwrap().payload.is_none());
+            p.output = Output::Response;
+            assert_eq!(serde_json::from_str::<Value>(p.text()).unwrap(), reply);
             if method == "tools/list" {
                 assert_eq!(reply["result"]["tools"][0]["name"], "search_source");
             }
@@ -484,6 +542,11 @@ mod tests {
         let reply = call(&mut p, &host, Call::Search);
         assert_eq!(reply["result"]["isError"], true);
         assert!(p.report.as_ref().unwrap().failed && p.text().contains("unavailable"));
+        p.output = Output::Response;
+        assert_eq!(
+            serde_json::from_str::<Value>(p.text()).unwrap()["error"],
+            "unavailable"
+        );
         p.start(Some(host), Call::Search);
         p.input(Field::Query, "new".into());
         p.poll();

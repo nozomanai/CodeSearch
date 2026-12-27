@@ -1,5 +1,5 @@
 //! One plain-text representation for the clipboard and native result view.
-use super::{Report, highlight};
+use super::{Document, Report, highlight};
 use codesearch::{FileHits, Page, ScopeStatus, SearchRequest};
 use std::{ops::Range, sync::Arc};
 
@@ -18,10 +18,16 @@ pub enum Style {
     Empty,
     Hint,
     Gap,
+    JsonKey,
+    JsonString(usize),
+    JsonNumber,
+    JsonLiteral,
+    JsonPunctuation,
 }
 
 #[derive(Default, PartialEq)]
 pub struct Layout {
+    pub json_lines: Option<usize>,
     pub matches: usize,
     pub files: usize,
     pub gutter: usize,
@@ -217,8 +223,10 @@ pub(super) fn report(page: Page, args: &SearchRequest) -> Report {
         out.file(file, args);
     }
     Report {
-        layout: Some(Arc::new(out.layout)),
-        body: out.text,
+        body: Document {
+            text: out.text,
+            layout: Some(Arc::new(out.layout)),
+        },
         next: page.next_cursor,
         generation: Some(page.generation),
         ..Default::default()
@@ -249,18 +257,18 @@ mod tests {
         let mut args = SearchRequest::new("tick");
         args.case_sensitive = false;
         args.context_lines = 1;
-        let output = report(page, &args);
+        let output = report(page, &args).body;
         let layout = output.layout.unwrap();
         assert_eq!((layout.matches, layout.files), (3, 2));
-        assert_eq!(output.body.matches("A/角色.cpp").count(), 1);
-        assert!(output.body.find("120:2").unwrap() < output.body.find("B/角色.cpp").unwrap());
-        assert!(output.body.contains("9:541") && output.body.contains("索引正在更新"));
-        assert!(output.body.contains("多个已收录文件"));
-        assert!(output.body.contains("无法读取 1  ·  二进制 2"));
-        for (prefix, _) in output.body.lines().filter_map(|s| s.split_once("│ ")) {
+        assert_eq!(output.text.matches("A/角色.cpp").count(), 1);
+        assert!(output.text.find("120:2").unwrap() < output.text.find("B/角色.cpp").unwrap());
+        assert!(output.text.contains("9:541") && output.text.contains("索引正在更新"));
+        assert!(output.text.contains("多个已收录文件"));
+        assert!(output.text.contains("无法读取 1  ·  二进制 2"));
+        for (prefix, _) in output.text.lines().filter_map(|s| s.split_once("│ ")) {
             assert_eq!(prefix.chars().count() + 2, layout.gutter);
         }
-        let units: Vec<_> = output.body.replace("\r\n", "\r").encode_utf16().collect();
+        let units: Vec<_> = output.text.replace("\r\n", "\r").encode_utf16().collect();
         let highlights: Vec<_> = layout
             .spans
             .iter()

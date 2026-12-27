@@ -34,6 +34,11 @@ fn character(style: Style, size: i32) -> CHARFORMAT2W {
         Empty => (0x16223b, None, true),
         Hint => (0x63718b, None, false),
         Gap => (0x16223b, None, false),
+        JsonKey => (0x2853b8, None, true),
+        JsonString(_) => (0x00735e, None, false),
+        JsonNumber => (0xa14a0a, None, false),
+        JsonLiteral => (0x7440bb, None, true),
+        JsonPunctuation => (0x526481, None, false),
     };
     let mut format = CHARFORMAT2W {
         Base: CHARFORMATW {
@@ -104,7 +109,7 @@ pub(super) fn apply(hwnd: HWND, layout: &Layout) {
             Base: PARAFORMAT {
                 cbSize: size_of::<PARAFORMAT2>() as u32,
                 dwMask: PFM_SPACEAFTER | PFM_OFFSET | PFM_TABSTOPS | PFM_ALIGNMENT,
-                wAlignment: if layout.matches == 0 {
+                wAlignment: if layout.json_lines.is_none() && layout.matches == 0 {
                     PFA_CENTER
                 } else {
                     PFA_LEFT
@@ -119,6 +124,24 @@ pub(super) fn apply(hwnd: HWND, layout: &Layout) {
         // twips, otherwise a leading tab can stop at the hanging indent.
         let twips = 1440. / GetDpiForWindow(hwnd).max(96) as f32;
         let cell = (size as f32 * 0.55 / twips).round() * twips;
+        if layout.json_lines.is_some() {
+            // Format all JSON paragraphs together, including lines with only braces.
+            SendMessageW(
+                hwnd,
+                EM_SETBKGNDCOLOR,
+                None,
+                Some(LPARAM(color(crate::view::JSON_BG).0 as isize)),
+            );
+            SendMessageW(hwnd, EM_SETSEL, None, Some(LPARAM(-1)));
+            para.Base.dwMask = PFM_SPACEAFTER | PFM_OFFSET | PFM_ALIGNMENT;
+            para.Base.dxOffset = (cell * 4.).round() as i32;
+            SendMessageW(
+                hwnd,
+                EM_SETPARAFORMAT,
+                None,
+                Some(LPARAM(&raw const para as isize)),
+            );
+        }
         let indent = layout.gutter as f32 * cell;
         for (i, stop) in para.Base.rgxTabs.iter_mut().enumerate() {
             *stop = (indent + 4. * (i + 1) as f32 * cell).round() as u32;
@@ -137,22 +160,22 @@ pub(super) fn apply(hwnd: HWND, layout: &Layout) {
                 Some(WPARAM(SCF_SELECTION as usize)),
                 Some(LPARAM(&raw const format as isize)),
             );
-            if matches!(
-                style,
-                Style::Divider | Style::Path | Style::Notice | Style::Empty | Style::Hint
-            ) {
-                para.Base.dxOffset = if *style == Style::Divider {
-                    indent.round() as i32
-                } else {
-                    0
-                };
-                SendMessageW(
-                    hwnd,
-                    EM_SETPARAFORMAT,
-                    None,
-                    Some(LPARAM(&raw const para as isize)),
-                );
-            }
+            let offset = match style {
+                Style::Divider => indent,
+                Style::Path | Style::Notice | Style::Empty | Style::Hint => 0.,
+                // Wrap long values one level deeper, leaving room on narrow screens.
+                Style::JsonString(depth) if range.len() > 20 => {
+                    (depth + 1).min(6) as f32 * 2. * cell
+                }
+                _ => continue,
+            };
+            para.Base.dxOffset = offset.round() as i32;
+            SendMessageW(
+                hwnd,
+                EM_SETPARAFORMAT,
+                None,
+                Some(LPARAM(&raw const para as isize)),
+            );
         }
         SendMessageW(
             hwnd,

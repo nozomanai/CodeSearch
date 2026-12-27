@@ -218,7 +218,10 @@ impl Scene<'_, '_> {
         };
         let color = if report.failed { RED } else { TEAL };
         let title = report.title.clone();
-        let layout = report.layout.clone();
+        let output = self.v.probe.output;
+        let layout = self.v.probe.document().and_then(|doc| doc.layout.clone());
+        let json_lines = layout.as_ref().and_then(|layout| layout.json_lines);
+        let can_decode = output == Output::Response && report.payload.is_some();
         let time = report
             .elapsed
             .map(|d| format!("{:.2} ms", d.as_secs_f64() * 1000.))
@@ -233,7 +236,7 @@ impl Scene<'_, '_> {
                 (Action::Output(Output::Request), "请求 JSON"),
                 (Action::Output(Output::Response), "响应 JSON"),
             ],
-            Action::Output(self.v.probe.output),
+            Action::Output(output),
         );
         let text = self.v.probe.text().to_owned();
         if !text.is_empty() {
@@ -245,7 +248,39 @@ impl Scene<'_, '_> {
                 false,
             );
         }
-        if let Some(stats) = &layout {
+        if let Some(lines) = json_lines.filter(|_| output != Output::Result) {
+            let decoded = can_decode && self.v.probe.payload_only;
+            let (label, width) = if decoded {
+                ("content[0].text", 122.)
+            } else {
+                ("JSON-RPC 2.0", 102.)
+            };
+            let tag = rect(x, y + 45., width, 23.);
+            self.c.fill(tag, 6., if decoded { MINT } else { SKY });
+            self.c.text(
+                tag,
+                label,
+                Mono(13),
+                if decoded { TEAL } else { BLUE },
+                Center,
+            );
+            let space = if can_decode { 134. } else { 0. };
+            self.c.text(
+                rect(x + width + 12., y + 35., w - width - 12. - space, 42.),
+                format!("{} 行  ·  {}", grouped(lines), bytes(text.len())),
+                Ui(12),
+                GRAY,
+                Left,
+            );
+            if can_decode {
+                self.option(
+                    Action::PayloadOnly,
+                    rect(x + w - 128., y + 40., 128., 32.),
+                    "仅看内层 JSON",
+                    decoded,
+                );
+            }
+        } else if let Some(stats) = layout.as_ref().filter(|_| json_lines.is_none()) {
             self.c.icon(Icon::Search, x + 1., y + 48., 16., BLUE);
             self.c.text(
                 rect(x + 24., y + 35., 100., 42.),
@@ -274,16 +309,22 @@ impl Scene<'_, '_> {
             self.c.dot(x + 5., y + 56., 3.5, color);
             self.c.text(
                 rect(x + 16., y + 37., w - 16., 38.),
-                title,
+                &title,
                 Ui(13),
                 color,
                 Left,
             );
         }
-        self.c.fill(rect(x, y + 77., w, 1.), 0., LINE);
         let mut body = rect(x, y + 88., w, bottom - y - 146.);
-        let format = layout.filter(|_| self.v.probe.output == Output::Result);
-        if format
+        if json_lines.is_some() {
+            let panel = rect(x, y + 77., w, bottom - y - 125.);
+            self.c.border(panel, 8., JSON_BG, LINE);
+            body = panel.inset(11., 8.);
+        } else {
+            self.c.fill(rect(x, y + 77., w, 1.), 0., LINE);
+            self.c.fill(rect(x, bottom - 48., w, 1.), 0., LINE);
+        }
+        if layout
             .as_ref()
             .is_some_and(|layout| layout.show_empty_icon())
         {
@@ -302,18 +343,38 @@ impl Scene<'_, '_> {
                 action: Action::Edit(Field::Output),
                 area: body,
                 label: text,
-                layout: format,
+                layout,
             });
         }
-        self.c.fill(rect(x, bottom - 48., w, 1.), 0., LINE);
         if let Some(g) = generation {
             self.c.icon(Icon::Layers, x + 1., bottom - 32., 16., GRAY);
             self.c.text(
                 rect(x + 23., bottom - 48., w - 163., 48.),
-                format!("索引 v{g}"),
+                if json_lines.is_some() {
+                    format!("索引 v{g}   ·   {time}")
+                } else {
+                    format!("索引 v{g}")
+                },
                 Ui(12),
                 GRAY,
                 Left,
+            );
+        } else if json_lines.is_some() && output != Output::Result {
+            self.c.dot(x + 5., bottom - 24., 3.5, color);
+            let right = if page > 1 { 140. } else { 0. };
+            self.c.text(
+                rect(x + 16., bottom - 48., w - right - 114., 48.),
+                title,
+                Ui(12),
+                color,
+                Left,
+            );
+            self.c.text(
+                rect(x + w - right - 98., bottom - 48., 98., 48.),
+                time,
+                Ui(12),
+                GRAY,
+                Right,
             );
         } else {
             self.c.text(

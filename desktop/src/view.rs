@@ -15,6 +15,7 @@ mod search;
 
 const BG: u32 = 0xf5f7fb;
 const WHITE: u32 = 0xffffff;
+pub const JSON_BG: u32 = 0xf7f9fd;
 const INK: u32 = 0x16223b;
 const TEXT: u32 = 0x34415b;
 const GRAY: u32 = 0x63718b;
@@ -87,6 +88,7 @@ pub enum Action {
     Test(Call),
     ResetTest,
     Output(Output),
+    PayloadOnly,
     CopyOutput,
     Problem,
 }

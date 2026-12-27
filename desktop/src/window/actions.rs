@@ -135,6 +135,7 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
             v.focus = Some(Field::Query);
         }),
         Action::Output(output) => edit(|v| v.probe.output = output),
+        Action::PayloadOnly => edit(|v| v.probe.payload_only ^= true),
         Action::CopyOutput => {
             if let Some(text) = access(|app| app.view.probe.text().to_owned()) {
                 copy(&text, "已复制当前内容")?;

@@ -172,7 +172,27 @@ fn search_fields_paging_json_and_index_settings() -> Result<()> {
     ] {
         click(control(&targets, Action::Output(tab)));
         let targets = draw(1050, 690, 1.)?;
-        assert!(edits::text(control(&targets, Action::Edit(Field::Output))).contains(key));
+        let displayed = edits::text(control(&targets, Action::Edit(Field::Output)));
+        assert!(displayed.contains(key));
+        assert_eq!(
+            targets.iter().any(|t| t.action == Action::PayloadOnly),
+            tab == Output::Response
+        );
+        if tab == Output::Response {
+            let full: serde_json::Value = serde_json::from_str(&displayed)?;
+            let inner: serde_json::Value =
+                serde_json::from_str(full["result"]["content"][0]["text"].as_str().unwrap())?;
+            click(control(&targets, Action::PayloadOnly));
+            let targets = draw(760, 540, 1.)?;
+            let decoded = edits::text(control(&targets, Action::Edit(Field::Output)));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&decoded)?, inner);
+            click(control(&targets, Action::PayloadOnly));
+            let targets = draw(1575, 1035, 1.5)?;
+            assert_eq!(
+                edits::text(control(&targets, Action::Edit(Field::Output))),
+                displayed
+            );
+        }
     }
     click(control(&targets, Action::MergeContext));
     let targets = draw(760, 540, 1.)?;
