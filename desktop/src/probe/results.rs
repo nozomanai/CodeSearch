@@ -14,6 +14,7 @@ pub enum Style {
     Context,
     Keyword,
     Terms,
+    Guard,
     Notice,
     Empty,
     Hint,
@@ -102,7 +103,7 @@ impl Writer {
         self.push(" │ ", Some(Style::Divider));
     }
 
-    fn hit(&mut self, text: &str, args: &SearchRequest, ids: &[usize]) {
+    fn hit(&mut self, text: &str, args: &SearchRequest, ids: &[usize], guards: &[usize]) {
         let mut at = 0;
         for range in highlight::ranges(text, args, ids) {
             self.push(&text[at..range.start], None);
@@ -113,6 +114,10 @@ impl Writer {
         if !ids.is_empty() {
             self.push("  ", None);
             self.push(&format!("{ids:?}"), Some(Style::Terms));
+        }
+        if !guards.is_empty() {
+            self.push("  ", None);
+            self.push(&format!("待核对条件行 {guards:?}"), Some(Style::Guard));
         }
     }
 
@@ -125,7 +130,7 @@ impl Writer {
                 let hit = hits.next_if(|hit| hit.line == line);
                 self.row(line, hit.map(|h| h.column), n > 0 && i == 0);
                 if let Some(hit) = hit {
-                    self.hit(text, args, &hit.query_ids);
+                    self.hit(text, args, &hit.query_ids, &hit.guard_lines);
                 } else {
                     self.push(text, Some(Style::Context));
                 }
@@ -138,7 +143,7 @@ impl Writer {
                 self.push(text, Some(Style::Context));
             }
             self.row(hit.line, Some(hit.column), gap && hit.before.is_empty());
-            self.hit(&hit.text, args, &hit.query_ids);
+            self.hit(&hit.text, args, &hit.query_ids, &hit.guard_lines);
             for (i, text) in hit.after.iter().enumerate() {
                 self.row(hit.line + i + 1, None, false);
                 self.push(text, Some(Style::Context));
@@ -237,6 +242,25 @@ pub(super) fn report(page: Page, args: &SearchRequest) -> Report {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guard_hints_remain_distinct_from_query_ids_and_context() {
+        let page = serde_json::from_value(json!({
+            "generation":1, "returnedMatches":2, "hasMore":false,
+            "files":[
+                {"root":"Game", "path":"A.h", "matches":[
+                    {"line":9,"column":1,"text":"Tick","queryIds":[1],"guardLines":[2]}]},
+                {"root":"Game", "path":"A.cpp", "blocks":[
+                    {"startLine":5,"endLine":6,"text":"#else\nTick","hits":[
+                        {"line":6,"column":1,"order":2,"queryIds":[1],"guardLines":[3,5]}]}]}
+            ]
+        }))
+        .unwrap();
+        let body = report(page, &SearchRequest::any(["Tick"])).body;
+        assert!(body.text.contains("Tick  [1]  待核对条件行 [2]"));
+        assert!(body.text.contains("Tick  [1]  待核对条件行 [3, 5]"));
+        assert_eq!(body.text.matches("待核对条件行").count(), 2);
+    }
 
     #[test]
     fn round_robin_groups_preserve_roots_columns_and_visible_highlights() {

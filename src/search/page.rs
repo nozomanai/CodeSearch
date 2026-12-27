@@ -1,6 +1,9 @@
 //! Presentation and size accounting. The stdio tool returns this JSON as MCP
 //! text, so every quote and backslash is escaped twice.
-use super::{MAX_QUERIES, SearchError, SearchFormat, SearchRequest, lines::Hit};
+use super::{
+    Budget, MAX_QUERIES, SearchError, SearchFormat, SearchRequest, extensions::FileExtension,
+    lines::Hit,
+};
 use crate::{index::IndexStats, source::Coverage};
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +103,9 @@ pub struct BlockHit {
     pub order: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query_ids: Vec<usize>,
+    /// Possible enclosing directives, as in Line::guard_lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +117,9 @@ pub struct Line {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query_ids: Vec<usize>,
     pub text: String,
+    /// One-based lines to check in this snapshot. Absence is inconclusive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_lines: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,7 +162,7 @@ fn snippet(line: &str, at: usize, length: usize) -> String {
 }
 
 impl Line {
-    fn from_hit(hit: &Hit<'_>, context: usize) -> Self {
+    fn from_hit(hit: &Hit<'_>, context: usize, guard_lines: &[usize]) -> Self {
         let column = hit.at - hit.start;
         let mut before = Vec::new();
         let mut after = Vec::new();
@@ -184,6 +193,7 @@ impl Line {
                 .map(|i| i + 1)
                 .collect(),
             text: snippet(&hit.source[hit.start..hit.end], column, hit.length),
+            guard_lines: guard_lines.to_vec(),
             before,
             after,
         }
@@ -216,6 +226,7 @@ impl Block {
             column: line.column,
             order,
             query_ids: line.query_ids.clone(),
+            guard_lines: line.guard_lines.clone(),
         });
         Self {
             start_line,
@@ -256,17 +267,30 @@ impl PageBuilder {
         self.page.returned_matches == self.limit
     }
 
-    /// Returning false leaves the whole hit for the next page. If even one
-    /// hit is too large, first drop optional context, never split UTF-8.
-    pub fn push(&mut self, root: &str, path: &str, hit: Hit<'_>) -> Result<bool, SearchError> {
+    /// Never shorten a branch chain to make a hit fit. On a fresh page
+    /// drop neighbors first, then the entire optional hint as a last resort.
+    pub fn push(
+        &mut self,
+        root: &str,
+        path: &str,
+        hit: Hit<'_>,
+        extension: &mut FileExtension,
+        budget: &Budget<'_>,
+    ) -> Result<bool, SearchError> {
         if self.full() {
             return Ok(false);
         }
-        if !self.try_push(root, path, Line::from_hit(&hit, self.context)) {
+        let mut guards = extension.guard_lines(&hit, budget)?;
+        let mut context = self.context;
+        while !self.try_push(root, path, Line::from_hit(&hit, context, guards)) {
             if self.page.returned_matches > 0 {
                 return Ok(false);
             }
-            if self.context == 0 || !self.try_push(root, path, Line::from_hit(&hit, 0)) {
+            if context > 0 {
+                context = 0;
+            } else if !guards.is_empty() {
+                guards = &[];
+            } else {
                 return Err(SearchError::TooLarge);
             }
         }

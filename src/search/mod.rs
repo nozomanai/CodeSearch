@@ -1,5 +1,6 @@
 //! Bounded, literal source search. No knowledge of stdio or the filesystem.
 pub(crate) mod cursor;
+mod extensions;
 pub(crate) mod files;
 pub(crate) mod info;
 mod lines;
@@ -11,6 +12,7 @@ use crate::{
     index::{Candidates, Filter, Snapshot},
 };
 use cursor::{Cursor, Cursors};
+use extensions::FileExtension;
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
@@ -352,6 +354,7 @@ struct Pending<'a> {
     id: usize,
     hit: lines::Hit<'a>,
     lines: lines::Lines<'a>,
+    extension: FileExtension,
 }
 
 struct Scan<'a> {
@@ -431,7 +434,7 @@ impl Scan<'_> {
                 let root = &self.config.roots[doc.key.root].name;
                 loop {
                     budget.check()?;
-                    if !output.push(root, &doc.key.path, file.hit)? {
+                    if !output.push(root, &doc.key.path, file.hit, &mut file.extension, budget)? {
                         return Ok(Some(Cursor {
                             segment: file.segment,
                             file: file.id,
@@ -477,6 +480,7 @@ impl Scan<'_> {
                         id,
                         lines,
                         hit,
+                        extension: FileExtension::for_path(&doc.key.path),
                     },
                     within,
                 )

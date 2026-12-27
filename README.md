@@ -1,6 +1,6 @@
 # CodeSearch
 
-Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动。通过 MCP 的 `search_source` 查关键词，或用 [`list_indexed_files` 按路径查文件](#按路径查文件)，再用 [`read_source` 按行读取源码](#按行读取源码)或用 [`read_ranges` 批量读取多个区间](#批量读取多个区间)。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
+Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动。通过 MCP 的 `search_source` 查关键词，或用 [`list_indexed_files` 按路径查文件](#按路径查文件)，再用 [`read_source` 按行读取源码](#按行读取源码)或用 [`read_ranges` 批量读取多个区间](#批量读取多个区间)。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 默认启用 [C++ 条件编译提示](#条件编译提示)，无需编译数据库、C++ 编译器、旧项目索引、Python 或数据库服务。客户端使用 stdio，无需开放端口。
 
 [架构与测试](docs/architecture.md) · [服务实测](research/mcp-results.json) · [早期方案调研](RESEARCH.md)
 
@@ -48,6 +48,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 - 勾选「多词 OR」后用 `|` 分隔关键词，例如 `Tick | BeginPlay`。面板会去掉每项两端的空白，命中行旁的 `[1, 2]` 表示两项都匹配。关闭此选项时，竖线和首尾空格按原文搜索。
 - 勾选「合并上下文」可将同一页、同一文件内相邻或重叠的片段合为连续代码块。命令行对应 `search Tick -C 2 --format blocks`。
 - 「结果」按文件首次出现的顺序分组，文件名前显示本页命中行数。蓝色 `› 行号:列号` 标记命中行，列号从 1 开始，按原行的 UTF-8 字节计。黄色高亮标出代码片段中匹配的关键词，灰色行显示上下文。
+- C++ 命中旁的绿色「待核对条件行 [64, 70]」对应响应里的 `guardLines`。它列出同一文件中建议回读的条件指令行号，与多词搜索的词编号分开显示。
 - 右下角箭头可翻页，游标自动填写，也可手动粘贴。修改搜索条件会清空旧游标。索引更新后若游标失效，清空游标从头查。
 - 「请求 JSON」和「响应 JSON」默认展示完整 JSON-RPC 消息，按值类型高亮，并显示格式化后的行数和大小。勾选「仅看内层 JSON」可查看 `result.content[0].text` 里的搜索数据或错误详情，取消勾选可回到完整响应。点击「复制」可复制当前视图的纯文本。参数错误、未就绪和超时会单独提示。
 - 右上角「MCP 协议测试」可以单独调用 `initialize`、`server/discover`、`ping`、`tools/list`、`resources/list`、`resources/templates/list` 和 `prompts/list`。没有索引时也能测试这些请求。可用 `tools/list` 核对搜索参数和根目录名称。
@@ -182,6 +183,31 @@ args = ["connect", "desktop"]
 - `updating: true` 表示已知存在待发布的改动或查询时快照已更换。保存后有短暂延迟，刚写入、通知还未送达时也可能查到旧版。`generation` 标识本次读取的快照。
 - `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
 - `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
+
+### 条件编译提示
+
+C++ 搜索扩展会在 `files[].matches[]` 和 `files[].blocks[].hits[]` 的每条命中上按需返回 `guardLines`。例如同一代码块中的两个 `Tick` 分别位于 `#if` 和 `#else`，第二条命中需要同时核对前面的条件和分支切换点。
+
+~~~json
+{
+  "startLine": 1,
+  "endLine": 5,
+  "text": "#if WITH_EDITOR\nTick();\n#else\nTick();\n#endif",
+  "hits": [
+    {"line": 2, "column": 1, "order": 1, "guardLines": [1]},
+    {"line": 4, "column": 1, "order": 2, "guardLines": [1, 3]}
+  ]
+}
+~~~
+
+行号从 1 开始，按同一快照的源码顺序排列。提示覆盖命中行之前尚未闭合的各层 `#if`、`#ifdef`、`#ifndef` 和已经过的 `#elif`、`#elifdef`、`#elifndef`、`#else`。命中指令本身时只看该物理行之前的状态。注释、字符串和日志仍可匹配。
+
+1. 按 `root` 和 `path` 汇总提示行，去重后将 `generation` 传给 `expectedGeneration`，用 [`read_ranges`](#批量读取多个区间) 一并读条件、命中正文和相关声明。条件有续行时读到表达式结束。收到 `stale_generation` 后重新搜索。
+2. 核对先前分支、取反和目标构建的宏值。例见 [UE 实测](plan/CodeSearch-GuardLines-Results.md)，`RequestLevel` 的定义和同名日志都指向 L88 的 `#if WITH_EDITOR`。当该值为 0 时，应继续核对基类实现。
+
+**缺少 `guardLines` 不能证明无条件编译。** 扩展只提醒当前文件中包围这条命中的指令，不展开宏，不决定分支是否生效。比如 `LAYOUT_FIELD_EDITORONLY` 的调用处可能没有提示，搜索其 `#define` 才能看到决定字段是否存在的 `WITH_EDITORONLY_DATA`。还要检查函数内部条件、包含文件和模块构建规则。读取工具本身不加提示。没有候选、扩展未启用或单条提示超出预算时省略字段，条件链不会截断。
+
+`cpp-guards` 是默认开启的 Cargo 功能，按后缀选择 `cc cpp cppm cxx h hh hpp hxx inc inl ipp ixx tpp`，忽略 ASCII 大小写。`.h` 和 `.inc` 按可能的 C++ 头文件处理。其他后缀沿用普通搜索。`--extensions` 只设置收录范围。用 `cargo build --release --locked --workspace --bins --no-default-features` 可在 `target/release` 构建关闭扩展的命令行服务和面板。共享模式由持有索引的服务决定是否生成提示。
 
 ### 多词搜索和 UE 源码定位
 

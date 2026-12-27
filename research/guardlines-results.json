@@ -1,0 +1,402 @@
+{
+  "environment": {
+    "date": "2026-12-27",
+    "engine": "UnrealEngine-Angelscript",
+    "engineHead": "f62dffb7861dfc70d27e4ab1441fae3a3dd8a173",
+    "codeSearchBefore": "ce0d2be3539a425646da055b79d4402c2d705f80",
+    "beforeSha256": "4ad2358449a3d1b675ebffc64bebd9fcddaba4ca2e3e4eb26d020979618997ec",
+    "afterSha256": "c9717c40484e16dedd5deff9cf965e26a0f389621ae43d613973107a5891d824",
+    "mode": "Windows x64 Release, stdio --engine-root --no-watch, ms and response bytes including LF",
+    "rustc": "1.92.0",
+    "python": "3.13.5",
+    "clang": "19.1.5",
+    "clangMode": "-std=c++23 -dump-raw-tokens and isolated -E -P",
+    "trackedCpp": 91740,
+    "filesInReport": 40,
+    "bytesInReport": 4009356,
+    "mismatchedChains": 0,
+    "rawTokenErrors": 0,
+    "firstPageTerms": 300,
+    "warmRounds": 5,
+    "stressRounds": 31
+  },
+  "before": {
+    "index": {
+      "generation": 1,
+      "files": 103677,
+      "sourceBytes": 960002122,
+      "segments": 61,
+      "postingCount": 127946649,
+      "postingBytes": 255893298,
+      "coverage": {
+        "unreadable": 0,
+        "tooLarge": 0,
+        "binary": 0,
+        "lossy": 0
+      },
+      "watching": false
+    },
+    "workflow": {
+      "calls": 3,
+      "totalBytes": 4080
+    },
+    "firstPages": {
+      "count": 300,
+      "totalMs": 144.5578,
+      "p50Ms": 0.2606,
+      "p95Ms": 1.5269,
+      "maxMs": 11.0932,
+      "maxBytes": 3451
+    },
+    "warmFirstPages": {
+      "count": 1500,
+      "totalMs": 676.6173,
+      "p50Ms": 0.2453,
+      "p95Ms": 1.4756,
+      "maxMs": 12.9473,
+      "maxBytes": 3452
+    },
+    "matches": {
+      "hits": 87383,
+      "count": 3115,
+      "totalMs": 1974.6504,
+      "p50Ms": 0.4287,
+      "p95Ms": 1.8321,
+      "maxMs": 3.1779,
+      "maxBytes": 3461
+    },
+    "blocks": {
+      "hits": 87383,
+      "count": 3531,
+      "totalMs": 2471.2769,
+      "p50Ms": 0.5066,
+      "p95Ms": 1.8444,
+      "maxMs": 3.2899,
+      "maxBytes": 3477
+    },
+    "stress": {
+      "EndMarker/matches": {
+        "pages": 1,
+        "hits": 1,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 7.0024,
+        "p50Ms": 0.1793,
+        "p95Ms": 0.5071,
+        "maxMs": 0.6002,
+        "maxBytes": 304
+      },
+      "EndMarker/blocks": {
+        "pages": 1,
+        "hits": 1,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 6.4082,
+        "p50Ms": 0.1772,
+        "p95Ms": 0.5207,
+        "maxMs": 0.5471,
+        "maxBytes": 366
+      },
+      "DenseHit/matches": {
+        "pages": 2,
+        "hits": 81,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 17.6478,
+        "p50Ms": 0.4342,
+        "p95Ms": 1.2958,
+        "maxMs": 1.4206,
+        "maxBytes": 3046
+      },
+      "DenseHit/blocks": {
+        "pages": 2,
+        "hits": 81,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 35.5597,
+        "p50Ms": 0.9276,
+        "p95Ms": 1.9273,
+        "maxMs": 1.9726,
+        "maxBytes": 3198
+      },
+      "CommonHit/matches": {
+        "pages": 6,
+        "hits": 192,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 21.7117,
+        "p50Ms": 0.6049,
+        "p95Ms": 1.3359,
+        "maxMs": 1.5296,
+        "maxBytes": 3429
+      },
+      "CommonHit/blocks": {
+        "pages": 9,
+        "hits": 192,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 26.9021,
+        "p50Ms": 0.6773,
+        "p95Ms": 1.8511,
+        "maxMs": 1.9149,
+        "maxBytes": 3431
+      }
+    }
+  },
+  "after": {
+    "index": {
+      "generation": 1,
+      "files": 103677,
+      "sourceBytes": 960002122,
+      "segments": 61,
+      "postingCount": 127946649,
+      "postingBytes": 255893298,
+      "coverage": {
+        "unreadable": 0,
+        "tooLarge": 0,
+        "binary": 0,
+        "lossy": 0
+      },
+      "watching": false
+    },
+    "workflow": {
+      "calls": 2,
+      "totalBytes": 2737
+    },
+    "firstPages": {
+      "count": 300,
+      "totalMs": 144.3025,
+      "p50Ms": 0.2611,
+      "p95Ms": 1.5459,
+      "maxMs": 10.7344,
+      "maxBytes": 3451
+    },
+    "warmFirstPages": {
+      "count": 1500,
+      "totalMs": 735.6295,
+      "p50Ms": 0.2829,
+      "p95Ms": 1.4475,
+      "maxMs": 11.3401,
+      "maxBytes": 3452
+    },
+    "matches": {
+      "hits": 87383,
+      "directiveLines": 1885,
+      "locations": 980,
+      "nonDirective": 85498,
+      "guarded": 22991,
+      "allOutsideContext": 20828,
+      "anyOutsideContext": 21081,
+      "hasEarlierBranch": 146,
+      "count": 3291,
+      "totalMs": 2378.4658,
+      "p50Ms": 0.5031,
+      "p95Ms": 2.0989,
+      "maxMs": 4.0171,
+      "maxBytes": 3459,
+      "filesWithDirectives": 39,
+      "commonFlags": {
+        "WITH_EDITOR": 12292,
+        "UE_BUILD_SHIPPING": 7631,
+        "UE_BUILD_TEST": 771,
+        "UE_WITH_REMOTE_OBJECT_HANDLE": 757,
+        "UE_ALLOW_EXEC_COMMANDS": 401,
+        "WITH_EDITORONLY_DATA": 315,
+        "DO_ENABLE_NET_TEST": 263,
+        "WITH_DYNAMIC_RESOLUTION": 167
+      }
+    },
+    "blocks": {
+      "hits": 87383,
+      "directiveLines": 1885,
+      "locations": 980,
+      "nonDirective": 85498,
+      "guarded": 22991,
+      "allOutsideContext": 20828,
+      "anyOutsideContext": 21081,
+      "hasEarlierBranch": 146,
+      "count": 3713,
+      "totalMs": 2997.8083,
+      "p50Ms": 0.5898,
+      "p95Ms": 2.1908,
+      "maxMs": 3.5851,
+      "maxBytes": 3477,
+      "filesWithDirectives": 39,
+      "commonFlags": {
+        "WITH_EDITOR": 12292,
+        "UE_BUILD_SHIPPING": 7631,
+        "UE_BUILD_TEST": 771,
+        "UE_WITH_REMOTE_OBJECT_HANDLE": 757,
+        "UE_ALLOW_EXEC_COMMANDS": 401,
+        "WITH_EDITORONLY_DATA": 315,
+        "DO_ENABLE_NET_TEST": 263,
+        "WITH_DYNAMIC_RESOLUTION": 167
+      }
+    },
+    "wrappers": {
+      "UE_EXPAND_IF_WITH_EDITOR": 5,
+      "withoutHints": 77,
+      "IF_WITH_EDITORONLY_DATA": 5,
+      "LAYOUT_FIELD_EDITORONLY": 63,
+      "LAYOUT_ARRAY_EDITORONLY": 4,
+      "changed": 77,
+      "files": 8
+    },
+    "stress": {
+      "EndMarker/matches": {
+        "pages": 1,
+        "hits": 1,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 11.7658,
+        "p50Ms": 0.3601,
+        "p95Ms": 0.529,
+        "maxMs": 0.5886,
+        "maxBytes": 304
+      },
+      "EndMarker/blocks": {
+        "pages": 1,
+        "hits": 1,
+        "guarded": 0,
+        "count": 31,
+        "totalMs": 13.6559,
+        "p50Ms": 0.3592,
+        "p95Ms": 0.8588,
+        "maxMs": 1.2127,
+        "maxBytes": 366
+      },
+      "DenseHit/matches": {
+        "pages": 2,
+        "hits": 81,
+        "guarded": 81,
+        "count": 31,
+        "totalMs": 29.0831,
+        "p50Ms": 0.8151,
+        "p95Ms": 1.6336,
+        "maxMs": 1.7494,
+        "maxBytes": 3405
+      },
+      "DenseHit/blocks": {
+        "pages": 2,
+        "hits": 81,
+        "guarded": 81,
+        "count": 31,
+        "totalMs": 53.0628,
+        "p50Ms": 1.4632,
+        "p95Ms": 2.5607,
+        "maxMs": 2.6041,
+        "maxBytes": 3465
+      },
+      "CommonHit/matches": {
+        "pages": 8,
+        "hits": 192,
+        "guarded": 192,
+        "count": 31,
+        "totalMs": 26.0126,
+        "p50Ms": 0.6348,
+        "p95Ms": 1.6175,
+        "maxMs": 1.6641,
+        "maxBytes": 3383
+      },
+      "CommonHit/blocks": {
+        "pages": 10,
+        "hits": 192,
+        "guarded": 192,
+        "count": 31,
+        "totalMs": 36.0373,
+        "p50Ms": 0.9318,
+        "p95Ms": 1.9146,
+        "maxMs": 2.3789,
+        "maxBytes": 3438
+      }
+    },
+    "directives": {
+      "pages": 100310,
+      "maxBytes": 3463,
+      "hits": 985328,
+      "files": 91740,
+      "filesWithDirectives": 24804,
+      "guarded": 201701,
+      "maxChain": 11,
+      "overEight": 97,
+      "openAtEofFiles": 4,
+      "locations": 110421,
+      "if": 88051,
+      "endif": 96636,
+      "else": 12298,
+      "ifdef": 4613,
+      "ifndef": 3976,
+      "elif": 1483
+    }
+  },
+  "repeatTimings": {
+    "before": {
+      "firstPages": {
+        "count": 300,
+        "totalMs": 139.4347,
+        "p50Ms": 0.2483,
+        "p95Ms": 1.2758,
+        "maxMs": 9.9806,
+        "maxBytes": 3451
+      },
+      "warmFirstPages": {
+        "count": 1500,
+        "totalMs": 661.9309,
+        "p50Ms": 0.2375,
+        "p95Ms": 1.3108,
+        "maxMs": 11.7297,
+        "maxBytes": 3452
+      },
+      "matches": {
+        "count": 3115,
+        "totalMs": 1923.5873,
+        "p50Ms": 0.3981,
+        "p95Ms": 1.9656,
+        "maxMs": 3.8351,
+        "maxBytes": 3461
+      },
+      "blocks": {
+        "count": 3531,
+        "totalMs": 2415.4383,
+        "p50Ms": 0.5176,
+        "p95Ms": 1.7836,
+        "maxMs": 3.0895,
+        "maxBytes": 3477
+      }
+    },
+    "after": {
+      "firstPages": {
+        "count": 300,
+        "totalMs": 149.4061,
+        "p50Ms": 0.2611,
+        "p95Ms": 1.418,
+        "maxMs": 10.466,
+        "maxBytes": 3451
+      },
+      "warmFirstPages": {
+        "count": 1500,
+        "totalMs": 697.5457,
+        "p50Ms": 0.2642,
+        "p95Ms": 1.3,
+        "maxMs": 11.127,
+        "maxBytes": 3452
+      },
+      "matches": {
+        "count": 3291,
+        "totalMs": 2406.3886,
+        "p50Ms": 0.4914,
+        "p95Ms": 2.1042,
+        "maxMs": 3.5832,
+        "maxBytes": 3459
+      },
+      "blocks": {
+        "count": 3713,
+        "totalMs": 3017.4062,
+        "p50Ms": 0.5772,
+        "p95Ms": 2.2384,
+        "maxMs": 4.597,
+        "maxBytes": 3477
+      }
+    }
+  }
+}

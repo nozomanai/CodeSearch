@@ -26,6 +26,228 @@ fn build(entries: &[(&str, &str)]) -> (TempDir, Service) {
 }
 
 #[test]
+fn cpp_extension_is_scoped_to_source_and_header_suffixes() {
+    let cpp = [
+        "cpp", "CPP", "cc", "cxx", "cppm", "ixx", "h", "hh", "hpp", "hxx", "inl", "inc", "ipp",
+        "tpp",
+    ];
+    let other = ["rs", "cs", "as", "ini", "usf", "hlsl", "c", "m", "mm"];
+    let dir = tempdir().unwrap();
+    for (i, suffix) in cpp.iter().chain(&other).enumerate() {
+        write(
+            dir.path(),
+            &format!("test{i}.{suffix}"),
+            "#if A\nneedle\n#endif",
+        );
+    }
+    let svc = start(Config::new(vec![dir.path().into()], vec![]).unwrap());
+    let mut q = SearchRequest::new("needle");
+    q.limit = 50;
+    let mut seen = 0;
+    loop {
+        let page = svc.search(q.clone()).unwrap();
+        for file in page.files {
+            let ext = file.path.rsplit_once('.').unwrap().1;
+            let hit = &file.matches[0];
+            if cfg!(feature = "cpp-guards") && cpp.contains(&ext) {
+                assert_eq!(hit.guard_lines, [1], "{ext}");
+            } else {
+                assert!(
+                    serde_json::to_value(hit)
+                        .unwrap()
+                        .get("guardLines")
+                        .is_none(),
+                    "{ext}"
+                );
+            }
+            seen += 1;
+        }
+        q.cursor = page.next_cursor;
+        if q.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, cpp.len() + other.len());
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn cpp_guards_track_each_branch_in_merged_blocks_and_matches() {
+    let rows = [
+        "  # ifdef OUTER",
+        " #ifndef INNER",
+        "  Tick();",
+        "\t#  elif B",
+        "Tick();",
+        "#elifdef C",
+        "Tick();",
+        "#elifndef D",
+        "Tick();",
+        "#elif E",
+        "Tick();",
+        "#else",
+        "Tick(); Other();",
+        "#endif",
+        "// Tick()",
+        "#else",
+        "LOG(\"Tick\");",
+        "#endif",
+        "Tick();",
+    ];
+    let (_dir, svc) = build(&[("Code.H", &rows.join("\r\n"))]);
+    let mut q = SearchRequest::any(["Tick", "Other"]);
+    q.context_lines = 1;
+    q.per_file = Some(1);
+    let expected = [
+        (3, vec![1, 2]),
+        (5, vec![1, 2, 4]),
+        (7, vec![1, 2, 4, 6]),
+        (9, vec![1, 2, 4, 6, 8]),
+        (11, vec![1, 2, 4, 6, 8, 10]),
+        (13, vec![1, 2, 4, 6, 8, 10, 12]),
+        (15, vec![1]),
+        (17, vec![1, 16]),
+        (19, vec![]),
+    ];
+    let page = svc.search(q.clone()).unwrap();
+    let hits = &page.files[0].matches;
+    assert_eq!(hits.len(), expected.len());
+    assert_eq!(hits[0].column, 3);
+    assert_eq!(hits[5].query_ids, [1, 2]);
+    q.format = SearchFormat::Blocks;
+    let blocks = svc.search(q).unwrap().files.remove(0).blocks;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].text, rows[1..].join("\n"));
+    assert_eq!(blocks[0].hits.len(), expected.len());
+    for (i, (line, guards)) in expected.iter().enumerate() {
+        let hit = &hits[i];
+        let other = &blocks[0].hits[i];
+        assert_eq!((hit.line, &hit.guard_lines), (*line, guards));
+        assert_eq!((other.line, &other.guard_lines), (*line, guards));
+        assert_eq!((other.order, other.column), (i + 1, hit.column));
+        assert_eq!(other.query_ids, hit.query_ids);
+    }
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn cpp_guards_ignore_fake_directives_and_handle_continued_lines() {
+    let rows = [
+        "#if WITH_EDITOR && \\",
+        "  !UE_BUILD_SHIPPING",
+        "/*",
+        "#endif",
+        "*/",
+        "auto s = u8R\"tag( )tag is not the end",
+        "#endif",
+        ")tag\";",
+        "#define STRINGIZE(endif) \\",
+        "  #endif",
+        "// ignored \\",
+        "#else",
+        "auto t = \"escaped \\\" /* \\",
+        " #endif\";",
+        "auto c = '\\''; // /*",
+        "const int x = 1'000; /*",
+        "#if FAKE",
+        "*/",
+        "#ifx BAD",
+        "#endif_extra",
+        "#elsewhere",
+        "#elif0",
+        "#IF BAD",
+        "hit",
+        "/* leading */ # /* gap */ if defined(UE_SERVER)",
+        "hit",
+        "#endif",
+        "#endif",
+        "hit",
+        "#else",
+        "#endif",
+        "hit",
+    ];
+    for eol in ["\n", "\r\n"] {
+        let (_dir, svc) = build(&[("test.cpp", &rows.join(eol))]);
+        let page = svc.search(SearchRequest::new("hit")).unwrap();
+        let guards: Vec<_> = page.files[0]
+            .matches
+            .iter()
+            .map(|h| h.guard_lines.clone())
+            .collect();
+        assert_eq!(guards, [vec![1], vec![1, 25], vec![], vec![]]);
+    }
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn cpp_line_splicing_precedes_directive_and_comment_recognition() {
+    let rows = [
+        "#i\\",
+        "f FLAG",
+        "/\\",
+        "*",
+        "#endif",
+        "*\\",
+        "/",
+        "hit",
+        "u8'a'; /*",
+        "#endif",
+        "*/",
+        "hit",
+        "#el\\",
+        "if OTHER",
+        "hit",
+        "#en\\",
+        "dif",
+        "hit",
+        "%:ifndef HEADER",
+        "hit",
+        "%:endif",
+        "hit",
+    ];
+    let (_dir, svc) = build(&[("test.cpp", &rows.join("\r\n"))]);
+    // Include intermediate physical lines as hits so a keyword can be split
+    // across calls to the extension, even in the same result block.
+    let mut q = SearchRequest::any(["hit", "f FLAG", "if OTHER", "dif"]);
+    q.limit = 50;
+    let page = svc.search(q).unwrap();
+    let guards: Vec<_> = page.files[0]
+        .matches
+        .iter()
+        .filter(|h| h.text == "hit")
+        .map(|h| h.guard_lines.clone())
+        .collect();
+    assert_eq!(
+        guards,
+        [vec![1], vec![1], vec![1, 13], vec![], vec![19], vec![]]
+    );
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn cpp_guard_positions_come_from_the_snapshot_before_the_hit_line() {
+    let middle = "ordinary();\n".repeat(20_000);
+    let text =
+        format!("#if outer\n{middle}#if closed\n#endif\nhit\n#else // hit\nhit\n#endif\nhit");
+    let (dir, svc) = build(&[("distant.cpp", &text)]);
+    fs::write(dir.path().join("distant.cpp"), "hit\n").unwrap();
+    let mut q = SearchRequest::new("hit");
+    q.limit = 1;
+    for (line, guards) in [
+        (20_004, vec![1]),
+        (20_005, vec![1]),
+        (20_006, vec![1, 20_005]),
+        (20_008, vec![]),
+    ] {
+        let page = svc.search(q.clone()).unwrap();
+        let h = &page.files[0].matches[0];
+        assert_eq!((h.line, &h.guard_lines), (line, &guards));
+        q.cursor = page.next_cursor;
+    }
+    assert!(q.cursor.is_none());
+}
+
+#[test]
 fn verifies_full_string_and_respects_file_boundaries() {
     let (_dir, svc) = build(&[
         ("a.h", "abc bcd cde\nabc\nde\nabc"),

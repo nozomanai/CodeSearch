@@ -30,6 +30,7 @@ fn character(style: Style, size: i32) -> CHARFORMAT2W {
         Context => (0x63718b, None, false),
         Keyword => (0x703d05, Some(0xffe49c), true),
         Terms => (0x6941bf, None, false),
+        Guard => (0x006f5f, None, false),
         Notice => (0x995602, None, false),
         Empty => (0x16223b, None, true),
         Hint => (0x63718b, None, false),
@@ -57,12 +58,12 @@ fn character(style: Style, size: i32) -> CHARFORMAT2W {
     } else {
         format.Base.dwEffects |= CFE_AUTOBACKCOLOR;
     }
-    if matches!(style, Path | File | Count | Notice | Empty | Hint) {
+    if matches!(style, Path | File | Count | Notice | Empty | Hint | Guard) {
         format.Base.dwMask |= CFM_FACE | CFM_SIZE;
         format.Base.yHeight =
             size * match style {
                 Count => 12,
-                Path | Hint | Notice => 13,
+                Path | Hint | Notice | Guard => 13,
                 Empty => 16,
                 _ => 14,
             } / 15;

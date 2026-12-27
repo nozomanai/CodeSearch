@@ -6,10 +6,14 @@ rust-version = "1.91"
 description = "CodeSearch desktop index service"
 publish = false
 
+[features]
+default = ["cpp-guards"]
+cpp-guards = ["codesearch/cpp-guards"]
+
 [target.'cfg(windows)'.dependencies]
 anyhow = "1.0"
 clipboard-win = "5.4"
-codesearch = { path = ".." }
+codesearch = { path = "..", default-features = false }
 dunce = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

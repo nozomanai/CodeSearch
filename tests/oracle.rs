@@ -10,11 +10,16 @@ type Matches = BTreeMap<(String, usize), (usize, String, Vec<usize>)>;
 fn pages_preserve_the_round_robin_sequence_in_both_formats() {
     let root = tempdir().unwrap();
     let counts = [32, 1, 7, 3, 1, 15, 3];
+    let mut files = Vec::new();
     for (id, count) in counts.iter().enumerate() {
-        let text = (1..=*count)
-            .map(|i| format!("match {i} {}\n", "\\\"汉".repeat(i % 7)))
-            .collect::<String>();
-        fs::write(root.path().join(format!("{id}.cpp")), text).unwrap();
+        let path = format!("{id}.cpp");
+        let mut text = String::from("#if A\n#elif B\n#else\n#if C\n");
+        for i in 1..=*count {
+            text.push_str(&format!("  match {i} {}\n", "\\\"汉".repeat(i % 7)));
+        }
+        text.push_str("#endif\n#endif\n");
+        fs::write(root.path().join(&path), &text).unwrap();
+        files.push((path, text));
     }
     let svc = Service::start(
         Config::new(vec![root.path().into()], vec![])
@@ -23,18 +28,20 @@ fn pages_preserve_the_round_robin_sequence_in_both_formats() {
     )
     .unwrap();
     svc.wait_ready(Duration::from_secs(5)).unwrap();
+    let request = SearchRequest::any(["汉", "match", "match"]);
+    let reference = reference(&files, &request);
+    let guards: &[usize] = if cfg!(feature = "cpp-guards") {
+        &[1, 2, 3, 4]
+    } else {
+        &[]
+    };
     for quota in [1, 2, 5] {
         // Independent ordering by (round, path, line), ignoring page boundaries.
-        let mut expected = Vec::new();
-        for (id, count) in counts.iter().enumerate() {
-            for line in 1..=*count {
-                expected.push((format!("{id}.cpp"), line));
-            }
-        }
-        expected.sort_by_key(|(path, line)| ((line - 1) / quota, path.clone(), *line));
+        let mut expected: Vec<_> = reference.keys().cloned().collect();
+        expected.sort_by_key(|(path, line)| ((line - 5) / quota, path.clone(), *line));
         for (limit, context) in [(1, 0), (4, 1), (9, 0), (19, 2), (50, 3)] {
             for format in [SearchFormat::Matches, SearchFormat::Blocks] {
-                let mut q = SearchRequest::new("match");
+                let mut q = request.clone();
                 q.limit = limit;
                 q.per_file = Some(quota);
                 q.context_lines = context;
@@ -47,10 +54,22 @@ fn pages_preserve_the_round_robin_sequence_in_both_formats() {
                     let mut hits = Vec::new();
                     for file in page.files {
                         for m in file.matches {
+                            assert_eq!(m.guard_lines, guards);
+                            assert_eq!(
+                                (m.column, m.text, m.query_ids),
+                                reference[&(file.path.clone(), m.line)]
+                            );
                             hits.push((hits.len() + 1, file.path.clone(), m.line));
                         }
                         for block in file.blocks {
+                            let rows: Vec<_> = block.text.split('\n').collect();
                             for hit in block.hits {
+                                let text = rows[hit.line - block.start_line].to_owned();
+                                assert_eq!(hit.guard_lines, guards);
+                                assert_eq!(
+                                    (hit.column, text, hit.query_ids),
+                                    reference[&(file.path.clone(), hit.line)]
+                                );
                                 hits.push((hit.order, file.path.clone(), hit.line));
                             }
                         }

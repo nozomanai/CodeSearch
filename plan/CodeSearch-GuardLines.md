@@ -1,8 +1,10 @@
 # CodeSearch · 搜索命中的条件编译提示 `guardLines`
 
-**设计草案 v0.1 · 2026-12-27 · 尚未实现**　｜　[问题来源](UE-WorldPartition-CodeSearch-MCP.md#L45) · [搜索接口](README.md#搜索接口) · [查询与分页](docs/architecture.md#为什么不会把候选误报成结果)
+**设计记录 v0.1 · 2026-12-27 · 已实现**　｜　[实测结果与已知盲点](CodeSearch-GuardLines-Results.md) · [问题来源](UE-WorldPartition-CodeSearch-MCP.md#L45) · [搜索接口](../README.md#条件编译提示) · [查询与分页](../docs/architecture.md#按文件选择搜索扩展)
 
-**首版提议**　在 C/C++ 的 `search_source` 命中上自动附加疑似外围条件的行号。例如第 206 行命中带有 `"guardLines":[88]`，AI 就知道判断运行时行为之前还要读第 88 行。CodeSearch 提供位置，AI 通过现有的 `read_source` 或 `read_ranges` 核对原文和目标构建。
+**落地方式**　默认启用可单独关闭的 [C++ 搜索扩展](../src/search/extensions/cpp.rs)。正文保留原方案的取舍。针对指令伪装在注释、原始字符串和宏续行里的反例，实际采用按需正向扫描，同一文件在本页继续搜索时复用状态。启用范围和编译开关以[当前说明](../README.md#条件编译提示)为准。
+
+**使用场景**　在 C++ 文件的 `search_source` 命中上自动附加疑似外围条件的行号。例如第 206 行命中带有 `"guardLines":[88]`，AI 就知道判断运行时行为之前还要读第 88 行。CodeSearch 提供位置，AI 通过现有的 `read_source` 或 `read_ranges` 核对原文和目标构建。
 
 **字段缺失不能证明代码会参与编译。** 提示只覆盖当前文件中疑似包裹命中行的预处理分支，可能误报或漏报。
 
@@ -31,7 +33,7 @@
 | 省略 | 未发现候选、文件类型未启用或无法提供提示时省略。调用方不能据此断言没有条件 |
 | 兼容 | 保持字面量命中、排序、列号、`queryIds` 和页内 `order` 语义。命中注释、字符串或日志时同样保留结果 |
 
-以下为拟议的 `matches[]` 单条结果。查询使用限定名，命中从第 6 列开始。
+以下为实测的 `matches[]` 单条结果。查询使用限定名，命中从第 6 列开始。
 
 ~~~json
 {
@@ -59,7 +61,7 @@
 ## 3. AI 如何核对
 
 1. 搜索得到命中后，按 `root`、`path` 汇总并去重提示行。定义与日志都指向第 88 行时，只需读一次。
-2. 将搜索响应的 `generation` 传给 `expectedGeneration`，用 [`read_ranges`](README.md#批量读取多个区间) 一次读取条件和命中正文。示例中的 `1` 仅代表报告当时的快照。
+2. 将搜索响应的 `generation` 传给 `expectedGeneration`，用 [`read_ranges`](../README.md#批量读取多个区间) 一次读取条件和命中正文。示例中的 `1` 仅代表报告当时的快照。
 3. 若遇到续行，读到条件表达式结束。若遇到 `#elif` 或 `#else`，核对前序分支。出现 `stale_generation` 时重新搜索，避免将旧行号套到新源码。
 4. 根据目标构建核对宏值。缺少构建信息时，保留条件式结论。即使没有提示，对影响运行时路径的关键重写仍应核对声明与实现。
 
@@ -75,11 +77,11 @@
 }
 ~~~
 
-建议在 [MCP 工具描述](src/mcp/protocol.rs#L37) 中增加以下说明，确保模型知道提示的局限。
+[MCP 工具描述](../src/mcp/protocol.rs#L35) 已说明回读方式、前序分支与缺字段的含义，并提醒模型核对目标构建、函数内部条件和包装宏的定义。
 
-> For C/C++ hits, guardLines lists possible enclosing preprocessor directives by line number. Check these lines with read_source or read_ranges before drawing build-specific conclusions. Missing guardLines does not establish unconditional compilation.
+## 4. 原提案的最小实现思路
 
-## 4. 最小实现思路
+下文保留反向扫描的设计依据。实测发现文件内有多处伪指令，最终实现采用[按需正向扫描](../docs/architecture.md#按文件选择搜索扩展)。
 
 从命中行的上一行开始，在快照原文中向上扫描。首版可按物理行识别指令，允许行首缩进和 `#` 后的空白，按完整指令名匹配。保留一个配对深度和一组候选行号。
 
@@ -96,14 +98,14 @@
 
 ### 接入位置和成本
 
-- [`Hit`](src/search/lines.rs#L29) 已有快照全文、行号和行首字节偏移。建议在 [`PageBuilder::push`](src/search/page.rs#L261) 通过页满检查后、计算响应体积前扫描。去掉邻行重试时复用结果。跳过游标之前的旧命中时不做分析。
-- [`Line` 和 `BlockHit`](src/search/page.rs#L96) 同步增加可选字段，[`Block::with_hit`](src/search/page.rs#L194) 合并上下文时逐条传递。沿用 [`Scan::round`](src/search/mod.rs#L420) 的时间预算和取消机制，避免扫描大文件时阻塞取消。
-- 提示参与 [双层 JSON 转义和分页计费](docs/architecture.md#L39)。搜索整帧含换行仍须 ≤ 4096 字节。当前页放不下就把整条命中留给下一页。若空页单条去掉邻行后仍因提示超限，建议整组省略提示并重试，避免返回残缺分支链或丢掉命中。
+- [`Hit`](../src/search/lines.rs#L29) 已有快照全文、行号和行首字节偏移。建议在 [`PageBuilder::push`](../src/search/page.rs#L272) 通过页满检查后、计算响应体积前扫描。去掉邻行重试时复用结果。跳过游标之前的旧命中时不做分析。
+- [`Line` 和 `BlockHit`](../src/search/page.rs#L99) 同步增加可选字段，[`Block::with_hit`](../src/search/page.rs#L204) 合并上下文时逐条传递。沿用 [`Scan::round`](../src/search/mod.rs#L423) 的时间预算和取消机制，避免扫描大文件时阻塞取消。
+- 提示参与 [双层 JSON 转义和分页计费](../docs/architecture.md#L39)。搜索整帧含换行仍须 ≤ 4096 字节。当前页放不下就把整条命中留给下一页。若空页单条去掉邻行后仍因提示超限，建议整组省略提示并重试，避免返回残缺分支链或丢掉命中。
 - 反向查全外层条件最坏要扫到文件头，同一文件多个命中可能重复扫描。先测实际代价，再决定是否按请求为同文件复用一次正向扫描。暂不新增常驻缓存。
 
 ## 5. 回归样例与验收
 
-本机 UE 样例沿用[原报告的引擎版本](UE-WorldPartition-CodeSearch-MCP.md#L22)。以下为预期值，尚未运行新增功能。常规 CI 使用合成源码，不依赖引擎工作树。
+本机 UE 样例沿用[原报告的引擎版本](UE-WorldPartition-CodeSearch-MCP.md#L22)。下列六项在 `matches` 和 `blocks` 中均符合预期。常规 CI 使用合成源码，不依赖引擎工作树。
 
 | 文件与命中行 | 预期 `guardLines` | 防止的错误 |
 | --- | --- | --- |
@@ -114,16 +116,11 @@
 | 同文件 L776，`PostLoad` | `[775]` | 忽略 `#if !WITH_EDITOR` 中的取反 |
 | `WorldPartitionLevelStreamingDynamic.h` L56，重写声明 | `[54]` | 只核对实现，遗漏声明条件 |
 
-- [ ] 在 [搜索测试](tests/search.rs) 中覆盖嵌套、已闭合内层、多重 `#elif`、`#else`、缩进、CRLF、同一行多词和跨分支合并。单独记录伪指令和续行反例。
-- [ ] 用 [独立匹配对照](tests/oracle.rs) 比较两种格式的全量分页结果。允许分页边界变化，拼接后原始命中、顺序和词编号应一致，无遗漏、无重复。
-- [ ] 在 [stdio 测试](tests/stdio.rs) 验证工具说明、整帧上限、超长条件链降级、续页和同代次回读。
-- [ ] 按 [现有基准](research/README.md#L5) 对比改动前后中位数、P95、最大响应字节和总页数。补测大文件尾部无外围条件、同文件密集命中、多文件常见词。文件大小不能代替耗时数据。
+- [x] 在 [搜索测试](../tests/search.rs) 中覆盖嵌套、已闭合内层、多重 `#elif`、`#else`、缩进、CRLF、同一行多词和跨分支合并。单独记录伪指令和续行反例。
+- [x] 用 [独立匹配对照](../tests/oracle.rs) 比较两种格式的全量分页结果。允许分页边界变化，拼接后原始命中、顺序和词编号应一致，无遗漏、无重复。
+- [x] 在 [stdio 测试](../tests/stdio.rs) 验证工具说明、整帧上限、超长条件链降级、续页和同代次回读。
+- [x] 沿用 [现有基准的抽样和计时方法](../research/README.md#条件编译提示复测)，在同一份 UE 上对比改动前后中位数、P95、最大响应字节和总页数。补测大文件尾部无外围条件、同文件密集命中、多文件常见词。
 
-## 6. 下一轮待定
+## 6. 实测后的决定
 
-| 决策 | 当前倾向 | 需要的证据 |
-| --- | --- | --- |
-| 哪些扩展名默认启用 | 先验证 UE 的 `.cpp`、`.h`，再确定其他 C/C++ 后缀范围 | 对照[现有扩展名](src/config.rs#L100)和项目使用情况 |
-| 是否区分未检查与未发现 | 首版统一省略。若模型经常将缺失理解为无条件，考虑显式标记不确定 | 观察 AI 对缺字段、超限和伪指令样例的判断 |
-| 是否限制扫描量或增加复用 | 先保留远距离条件，避免固定回看行数 | 对比重复反向扫描与单请求正向扫描的延迟、漏报率 |
-| 是否扩展到读取工具 | 先仅在搜索命中上提示 | 统计直接按行读取时仍然发生的误判 |
+保留 C++ 搜索扩展和按请求复用的正向扫描，无固定回看行数。仍只对搜索命中提示，未检查和未发现都省略字段。[包装宏实测](CodeSearch-GuardLines-Results.md)显示，单靠调用位置无法判断代码在目标构建里是否存在。通过工具说明引导回读定义，保持 `guardLines` 只指向同一文件内的条件行。

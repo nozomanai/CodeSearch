@@ -2,6 +2,25 @@
 
 [回到调研结论](../RESEARCH.md) · [使用 Rust MCP 服务](../README.md)
 
+## 条件编译提示复测
+
+[实测结论](../plan/CodeSearch-GuardLines-Results.md) · [汇总数据](guardlines-results.json) · [MCP 对照脚本](guardlines.py) · [Clang 词法对照与预处理](guard_reference.py)
+
+从仓库根目录运行。脚本中的断言、原文片段与行号针对报告所用的 UnrealEngine-Angelscript 提交。需要 Python 3.10+、Git 和两版 Release 程序。以下例子使用本机的旧版备份。去掉 `--before` 可只验新版，去掉 `--clang` 则只测 MCP。正常使用 CodeSearch 无需 Clang。
+
+~~~powershell
+python -B research/guardlines.py `
+    --engine D:/PROGRAM/SOFT/UE/UnrealEngine-Angelscript `
+    --exe bin/codesearch.exe --before bin/codesearch.exe.before-guard-lines.bak `
+    --clang D:/PROGRAM/VS/IDE/VC/Tools/Llvm/x64/bin/clang.exe
+~~~
+
+若没有历史构建，用 `cargo build --release --workspace --bins --locked --no-default-features` 编译关闭扩展的对照版，复制 `target/release/codesearch.exe` 到单独路径，再执行 `.\scripts\build.ps1` 生成启用扩展的版本。两种对照的含义不同，记录时注明使用哪一种。
+
+- 两版分别以 `--no-watch --engine-root` 启动常驻服务。复用下文的抽样算法，在引擎 Git 跟踪的 C++ 文件中抽取 300 个查询，测一次首轮和五轮热查询。每个查询只取第一页。另对原报告引用的 40 个文件分别遍历两种格式的全部页，检查行列、词编号、顺序和每条条件链。合成负载各重复 31 次，按每次读完所有页的时间统计。
+- 传入 `--clang` 时，以 C++23 模式读取原始词法单元，保留各分支并跳过注释与字符串中的伪指令。另用 `-E -P` 切换两个开关，核对真实的 World Partition 片段和四种指定包装宏的调用。脚本只打印汇总统计，每个构建一行 JSON。
+- 加 `--full` 会在默认排除规则下遍历 `Engine/Source` 与 `Engine/Plugins` 中受 Git 跟踪的 C++ 文件。逐文件核对 MCP 搜索 `#` 或 `%:` 得到的每一条命中，包括没有条件指令的文件，并确认每个分支起点至少被提示一次。全量词法分析需要较长时间，复测期间应保持引擎工作树不变。
+
 ## v0.1.0 服务复测
 
 在项目根目录构建 Release 后，执行下面的命令。计时从写入请求开始，到收到完整的 stdio 响应结束。每次都实际调用 search_source，不包含大模型生成时间。建库、握手和常驻内存另列。默认启用文件监听，最多 10 条、每文件每轮 2 条。热文件缓存，未主动清缓存。此复测独立于下面的调研程序。

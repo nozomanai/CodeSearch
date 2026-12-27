@@ -187,7 +187,11 @@ fn windows_bridge_handles_a_partial_reply_and_cancel_on_disconnect() {
 fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("Source.cpp");
-    fs::write(&file, format!("original\n{}", "a\n".repeat(2000))).unwrap();
+    fs::write(
+        &file,
+        format!("#if FIRST\noriginal\n#endif\n{}", "a\n".repeat(1998)),
+    )
+    .unwrap();
     fs::write(dir.path().join("Source.h"), "").unwrap();
     let name = format!("test-{}", std::process::id());
     let exe = env!("CARGO_BIN_EXE_codesearch");
@@ -221,6 +225,8 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     }
     let original = content(&a.read());
     assert_eq!(original["returnedMatches"], 1);
+    #[cfg(feature = "cpp-guards")]
+    assert_eq!(original["files"][0]["matches"][0]["guardLines"], json!([1]));
     assert_eq!(content(&b.read())["returnedMatches"], 0);
     let mut read = json!({"root":original["files"][0]["root"],"file":"Source.cpp",
                           "startLine":1,"endLine":2001});
@@ -238,7 +244,7 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let first = content(&a.tool(json!(18), "list_indexed_files", files.clone()));
     assert_eq!(first["paths"], json!(["Source.cpp"]));
     files["cursor"] = first["nextCursor"].clone();
-    fs::write(&file, "replacement").unwrap();
+    fs::write(&file, "#if SECOND\n#else\nreplacement\n#endif\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let updated = loop {
         let p = content(&b.call(json!(12), json!({"query":"replacement"})));
@@ -249,6 +255,11 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(updated["generation"], 2);
+    #[cfg(feature = "cpp-guards")]
+    assert_eq!(
+        updated["files"][0]["matches"][0]["guardLines"],
+        json!([1, 2])
+    );
     let info = content(&a.tool(json!(17), "index_info", json!({"root":read["root"]})));
     assert_eq!(info["generation"], updated["generation"]);
     assert_eq!(
@@ -387,6 +398,17 @@ fn handshake_list_query_paginate_and_close() {
     ] {
         assert!(description.contains(hint));
     }
+    assert_eq!(
+        description.contains("guardLines"),
+        cfg!(feature = "cpp-guards")
+    );
+    if cfg!(feature = "cpp-guards") {
+        assert!(description.contains("wrapper macro definitions"));
+        assert!(description.contains("read_ranges"));
+        assert!(
+            description.contains("Missing guardLines does not establish unconditional compilation")
+        );
+    }
     let schema = &search["inputSchema"];
     assert_eq!(
         schema["oneOf"],
@@ -448,6 +470,7 @@ fn handshake_list_query_paginate_and_close() {
     let first = content(&client.call(json!("first"), args.clone()));
     assert_eq!(first["files"][0]["matches"][0]["line"], 2);
     assert!(first["files"][0]["matches"][0].get("queryIds").is_none());
+    assert!(first["files"][0]["matches"][0].get("guardLines").is_none());
     assert_eq!(first["returnedMatches"], 2);
     assert_eq!(first["hasMore"], true);
     args["cursor"] = first["nextCursor"].clone();
@@ -463,6 +486,130 @@ fn handshake_list_query_paginate_and_close() {
     let empty = client.call(json!(4), json!({"query":"no_such_needle"}));
     assert_eq!(empty["result"]["isError"], false);
     assert_eq!(content(&empty)["returnedMatches"], 0);
+    client.close();
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn guard_lines_lead_to_the_same_snapshot_in_a_single_batch() {
+    let dir = tempdir().unwrap();
+    let body = format!(
+        "#if WITH_EDITOR\r\n{}bool Demo::RequestLevel() {{}}\r\n#else\r\n// RequestLevel\r\n#endif\r\n",
+        "// padding\r\n".repeat(120),
+    );
+    let path = dir.path().join("Demo.cpp");
+    fs::write(&path, body).unwrap();
+    fs::write(
+        dir.path().join("Demo.h"),
+        "#if WITH_EDITOR\nbool RequestLevel();\n#endif",
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let mut client = Client::spawn(cmd, Some(dir));
+    let page = content(&client.call(json!(1), json!({"query":"RequestLevel","contextLines":1})));
+    let files = &page["files"];
+    let first = &files[0]["matches"][0];
+    assert_eq!(first["line"], 122);
+    assert_eq!(first["guardLines"], json!([1]));
+    assert_eq!(files[0]["matches"][1]["guardLines"], json!([1, 123]));
+    assert_eq!(files[1]["matches"][0]["guardLines"], json!([1]));
+    let mut args = json!({
+        "root":files[0]["root"], "expectedGeneration":page["generation"],
+        "ranges":[
+            {"file":files[0]["path"], "startLine":first["guardLines"][0], "endLine":1},
+            {"file":files[0]["path"], "startLine":first["line"], "endLine":124},
+            {"file":files[1]["path"], "startLine":files[1]["matches"][0]["guardLines"][0], "endLine":2}
+        ]
+    });
+    fs::write(path, "changed").unwrap();
+    let read = content(&client.tool(json!(2), "read_ranges", args.clone()));
+    assert_eq!(read["generation"], page["generation"]);
+    assert_eq!(read["hasMore"], false);
+    assert_eq!(read["parts"][0]["text"], "#if WITH_EDITOR\n");
+    assert_eq!(
+        read["parts"][1]["text"],
+        "bool Demo::RequestLevel() {}\n#else\n// RequestLevel\n"
+    );
+    assert_eq!(
+        read["parts"][2]["text"],
+        "#if WITH_EDITOR\nbool RequestLevel();\n"
+    );
+    args["expectedGeneration"] = json!(page["generation"].as_u64().unwrap() + 1);
+    assert_eq!(
+        content(&client.tool(json!(3), "read_ranges", args))["error"],
+        "stale_generation"
+    );
+    client.close();
+}
+
+#[cfg(feature = "cpp-guards")]
+#[test]
+fn guard_chains_page_whole_then_yield_to_the_hit_under_the_modern_frame_limit() {
+    let dir = tempdir().unwrap();
+    let padding = format!("// {}\n", "\\\"\t".repeat(80)).repeat(3);
+    let body = format!(
+        "#if OUTER\n#if A\n{}{padding}hit1\nhit2\n{padding}#endif\n{}hit3\n{}hit4\n#endif\nhit5\n",
+        "#elif B\n".repeat(500),
+        "#if DEEP\n".repeat(2_000),
+        "#endif\n".repeat(2_000),
+    );
+    fs::write(dir.path().join("Deep.cpp"), body).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let mut client = Client::spawn(cmd, Some(dir));
+    let chain = json!((1..=502).collect::<Vec<_>>());
+    for format in ["matches", "blocks"] {
+        for context in [0, 3] {
+            let mut request = json!({"jsonrpc":"2.0","id":"x".repeat(190),"method":"tools/call",
+                "params":{"name":"search_source",
+                    "arguments":{"queries":["hit","hit"],"format":format,"limit":50,"contextLines":context},
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities":{}}}});
+            let mut lines = Vec::new();
+            let mut pages = 0;
+            loop {
+                client.write(&request);
+                let reply = client.read(); // checks the whole frame, including LF
+                assert_eq!(reply["result"]["isError"], false);
+                let page = content(&reply);
+                let file = &page["files"][0];
+                let hits: Vec<_> = if format == "blocks" {
+                    file["blocks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|b| b["hits"].as_array().unwrap())
+                        .collect()
+                } else {
+                    file["matches"].as_array().unwrap().iter().collect()
+                };
+                assert!(!hits.is_empty());
+                assert_eq!(page["returnedMatches"], hits.len());
+                pages += 1;
+                for hit in hits {
+                    assert_eq!(hit["queryIds"], json!([1, 2]));
+                    lines.push(hit["line"].as_u64().unwrap());
+                    match lines.len() {
+                        1 | 2 => {
+                            assert_eq!(pages, lines.len());
+                            assert_eq!(hit["guardLines"], chain);
+                            assert!(hit.get("before").is_none() && hit.get("after").is_none());
+                        }
+                        3 | 5 => assert!(hit.get("guardLines").is_none()),
+                        4 => assert_eq!(hit["guardLines"], json!([1])),
+                        _ => panic!("duplicate hit"),
+                    }
+                }
+                if page["hasMore"] == false {
+                    break;
+                }
+                request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
+            }
+            assert_eq!(lines, [506, 507, 2512, 4513, 4515]);
+            assert!(pages >= 3);
+        }
+    }
     client.close();
 }
 

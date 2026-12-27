@@ -32,9 +32,14 @@ fn definitions(roots: &[Root]) -> Value {
     let mut search_root = root.clone();
     search_root["description"] = json!("Optional root name. Omit to search all.");
     let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
+    let guard_hint = if cfg!(feature = "cpp-guards") {
+        " On C++ hits, guardLines lists possible enclosing directives by line, including earlier branches. Check them with read_source or read_ranges using expectedGeneration. Verify target build flags, branches inside functions and wrapper macro definitions, which can remove calls or fields. Missing guardLines does not establish unconditional compilation."
+    } else {
+        ""
+    };
     let search = json!({
         "name": SEARCH,
-        "description": "Search source lines, including comments and strings. Supply exactly one of query or queries (literal OR). For C++ definitions, search ClassName::FunctionName without the trailing '(' as it may be on the next line. Inspect contextLines or read_source to confirm. For UE RPCs with wholeWord, include Foo, Foo_Implementation and, for WithValidation, Foo_Validate in queries. Results use 1-based lines and UTF-8 byte columns grouped by root and path. Check coverage for skipped or lossy files. If updating, retry after edits settle. If hasMore, repeat unchanged arguments plus cursor=nextCursor. No regex or semantic resolution.",
+        "description": format!("Search source lines, including comments and strings. Supply exactly one of query or queries (literal OR). For C++ definitions, search ClassName::FunctionName without the trailing '(' as it may be on the next line. Inspect contextLines or read_source to confirm.{guard_hint} For UE RPCs with wholeWord, include Foo, Foo_Implementation and, for WithValidation, Foo_Validate in queries. Results use 1-based lines and UTF-8 byte columns grouped by root and path. Check coverage for skipped or lossy files. If updating, retry after edits settle. If hasMore, repeat unchanged arguments plus cursor=nextCursor. No regex or semantic resolution."),
         "annotations": annotations,
         "inputSchema": {
             "type":"object", "additionalProperties":false,

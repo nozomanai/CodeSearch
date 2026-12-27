@@ -57,7 +57,10 @@ pub enum Field {
 
 impl Field {
     pub fn is_setting(self) -> bool {
-        matches!(self, Self::Extensions | Self::IgnoreDirs | Self::IgnorePatterns)
+        matches!(
+            self,
+            Self::Extensions | Self::IgnoreDirs | Self::IgnorePatterns
+        )
     }
 }
 
@@ -448,7 +451,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(
             root.join("角色.cpp"),
-            "before\n中 Tick()\nTickComponent()\ntick()\nafter",
+            "#if before\n中 Tick()\nTickComponent()\ntick()\nafter\n#endif",
         )
         .unwrap();
         fs::write(root.join("other.h"), "Tick").unwrap();
@@ -468,6 +471,10 @@ mod tests {
         let reply = call(&mut p, &host, Call::Search);
         assert_eq!(reply["result"]["isError"], false);
         assert!(p.text().contains("示例/角色.cpp"));
+        assert_eq!(
+            p.text().contains("待核对条件行 [1]"),
+            cfg!(feature = "cpp-guards")
+        );
         assert!(
             p.text().contains("2:5")
                 && p.text().contains("before")
@@ -493,6 +500,11 @@ mod tests {
         p.payload_only = true;
         assert_eq!(serde_json::from_str::<Value>(p.text()).unwrap(), payload);
         assert_eq!(payload["files"][0]["path"], "角色.cpp");
+        let hit = &payload["files"][0]["matches"][0];
+        assert_eq!(
+            hit.get("guardLines").is_some(),
+            cfg!(feature = "cpp-guards")
+        );
         p.payload_only = false;
         assert_eq!(p.text(), full);
         call(&mut p, &host, Call::Previous);

@@ -11,6 +11,10 @@ members = ["desktop"]
 default-members = [".", "desktop"]
 resolver = "3"
 
+[features]
+default = ["cpp-guards"]
+cpp-guards = []
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
