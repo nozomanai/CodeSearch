@@ -10,6 +10,7 @@ use crate::{
     search::{
         self, Budget, Page,
         cursor::Cursors,
+        files::{self, FilesPage, FilesRequest},
         info::{self, IndexInfo, InfoRequest},
         read::{
             self, ReadPage, ReadRequest,
@@ -236,6 +237,25 @@ impl Service {
         request.validate()?;
         let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
             ranges::run(snapshot, &self.config, &self.cursors, request, budget)
+        })?;
+        page.updating = updating;
+        Ok(page)
+    }
+
+    pub(crate) fn list_indexed_files_until(
+        &self,
+        request: FilesRequest,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<FilesPage, SearchError> {
+        let budget = Budget {
+            cancelled,
+            deadline,
+        };
+        budget.check()?;
+        request.validate()?;
+        let (mut page, updating) = self.with_snapshot(&budget, |snapshot, budget| {
+            files::run(snapshot, &self.config, &self.cursors, request, budget)
         })?;
         page.updating = updating;
         Ok(page)

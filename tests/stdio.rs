@@ -121,6 +121,7 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("Source.cpp");
     fs::write(&file, format!("original\n{}", "a\n".repeat(2000))).unwrap();
+    fs::write(dir.path().join("Source.h"), "").unwrap();
     let name = format!("test-{}", std::process::id());
     let exe = env!("CARGO_BIN_EXE_codesearch");
     let mut host_cmd = Command::new(exe);
@@ -166,6 +167,10 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     assert_eq!(batch["hasMore"], true);
     assert!(batch["parts"][0]["endLine"].as_u64().unwrap() > 1000);
     ranges["cursor"] = batch["nextCursor"].clone();
+    let mut files = json!({"root":read["root"],"limit":1});
+    let first = content(&a.tool(json!(18), "list_indexed_files", files.clone()));
+    assert_eq!(first["paths"], json!(["Source.cpp"]));
+    files["cursor"] = first["nextCursor"].clone();
     fs::write(&file, "replacement").unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let updated = loop {
@@ -179,6 +184,10 @@ fn windows_shared_host_isolates_clients_and_tracks_edits_once() {
     assert_eq!(updated["generation"], 2);
     let info = content(&a.tool(json!(17), "index_info", json!({"root":read["root"]})));
     assert_eq!(info["generation"], updated["generation"]);
+    assert_eq!(
+        content(&a.tool(json!(19), "list_indexed_files", files))["error"],
+        "invalid_cursor"
+    );
     assert_eq!(
         content(&a.tool(json!(16), "read_ranges", ranges))["error"],
         "stale_generation"
@@ -286,7 +295,7 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("ttlMs").is_none());
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 4);
+    assert_eq!(listed.len(), 5);
     let search = listed
         .iter()
         .find(|t| t["name"] == "search_source")
@@ -330,12 +339,25 @@ fn handshake_list_query_paginate_and_close() {
         schema["properties"]["root"],
         batch["inputSchema"]["properties"]["root"]
     );
-    for name in ["search_source", "read_source", "read_ranges", "index_info"] {
-        let tool = listed.iter().find(|tool| tool["name"] == name).unwrap();
+    let files = listed
+        .iter()
+        .find(|t| t["name"] == "list_indexed_files")
+        .unwrap();
+    let schema = &files["inputSchema"];
+    assert_eq!(schema["required"], json!(["root"]));
+    let props = &schema["properties"];
+    assert_eq!(props["root"], info["inputSchema"]["properties"]["root"]);
+    assert_eq!(props["filePattern"]["maxLength"], 1024);
+    assert_eq!(props["limit"]["minimum"], 1);
+    assert_eq!(props["limit"]["maximum"], 50);
+    assert_eq!(props["limit"]["default"], 10);
+    assert_eq!(props["cursor"]["maxLength"], 96);
+    assert!(listed.iter().any(|t| t["name"] == "read_source"));
+    for tool in listed {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         let properties = &tool["inputSchema"]["properties"];
-        if matches!(name, "search_source" | "index_info") {
+        if !matches!(tool["name"].as_str(), Some("read_source" | "read_ranges")) {
             assert!(properties.get("maxResponseBytes").is_none());
         } else {
             let bytes = &properties["maxResponseBytes"];
@@ -363,6 +385,187 @@ fn handshake_list_query_paginate_and_close() {
     let empty = client.call(json!(4), json!({"query":"no_such_needle"}));
     assert_eq!(empty["result"]["isError"], false);
     assert_eq!(content(&empty)["returnedMatches"], 0);
+    client.close();
+}
+
+#[test]
+fn list_indexed_files_filters_snapshot_paths_and_feeds_read_source() {
+    let dir = tempdir().unwrap();
+    let game = dir.path().join("Game");
+    let engine = dir.path().join("Engine");
+    let path = "Source/WorldPartition/WorldPartitionSubsystem.cpp";
+    for root in [&game, &engine] {
+        fs::create_dir_all(root.join("Source/WorldPartition")).unwrap();
+        fs::write(root.join(path), "snapshot\n").unwrap();
+    }
+    fs::write(game.join("Empty.h"), "").unwrap();
+    fs::write(game.join("Binary.cpp"), b"\0").unwrap();
+    fs::write(game.join("Excluded.txt"), "hidden").unwrap();
+    fs::write(engine.join("Other.cpp"), "other root").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"])
+        .arg(&game)
+        .arg("--engine-root")
+        .arg(&engine);
+    let mut client = Client::spawn(cmd, None);
+    let all = content(&client.tool(json!(1), "list_indexed_files", json!({"root":"game"})));
+    assert_eq!(all["root"], "Game");
+    assert_eq!(all["paths"], json!(["Empty.h", path]));
+    assert_eq!(all["hasMore"], false);
+    fs::remove_file(game.join(path)).unwrap();
+    fs::write(game.join("Later.cpp"), "new").unwrap();
+    for pattern in [
+        "Source/WorldPartition/**WorldPartitionSubsystem.cpp",
+        r"source\*.CPP",
+        "*.cpp",
+    ] {
+        let page = content(&client.tool(
+            json!(2),
+            "list_indexed_files",
+            json!({"root":"Game","filePattern":pattern,"limit":1}),
+        ));
+        assert_eq!(page["paths"], json!([path]));
+        assert_eq!(page["generation"], all["generation"]);
+        assert_eq!(page["hasMore"], false);
+        assert!(page.get("nextCursor").is_none());
+    }
+    let read = content(&client.tool(
+        json!(3),
+        "read_source",
+        json!({
+            "root":all["root"],"file":all["paths"][1],"expectedGeneration":all["generation"],
+            "startLine":1,"endLine":1
+        }),
+    ));
+    assert_eq!(read["text"], "snapshot\n");
+    let miss = client.tool(json!(4), "list_indexed_files",
+        json!({"root":"Game","filePattern":"Source/WorldPartition/**WorldPartitionSubSystemBad.cpp"}));
+    assert_eq!(miss["result"]["isError"], false);
+    let page = content(&miss);
+    assert_eq!(page["paths"], json!([]));
+    assert_eq!(page["hasMore"], false);
+    assert!(page.get("nextCursor").is_none());
+    client.close();
+}
+
+#[test]
+fn list_indexed_files_pages_in_search_order_and_binds_the_request() {
+    let dir = tempdir().unwrap();
+    let game = dir.path().join("Game");
+    let other = dir.path().join("Other");
+    fs::create_dir_all(game.join("Plugins")).unwrap();
+    fs::create_dir(game.join("ThirdParty")).unwrap();
+    fs::create_dir(&other).unwrap();
+    for path in [
+        "Z.cpp",
+        "B.cpp",
+        "Plugins/A.cpp",
+        "ThirdParty/A.cpp",
+        "ThirdParty/Z.h",
+    ] {
+        fs::write(game.join(path), "hit").unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"])
+        .arg(&game)
+        .arg("--project-root")
+        .arg(&other);
+    let mut client = Client::spawn(cmd, None);
+    let mut args = json!({"root":"Game","filePattern":"*.cpp","limit":2});
+    let first = content(&client.tool(json!(1), "list_indexed_files", args.clone()));
+    assert_eq!(first["paths"], json!(["B.cpp", "Z.cpp"]));
+    assert_eq!(first["hasMore"], true);
+    args["cursor"] = first["nextCursor"].clone();
+    for (key, value) in [
+        ("root", json!("Other")),
+        ("filePattern", json!("*.h")),
+        ("limit", json!(3)),
+        ("cursor", json!("fake")),
+    ] {
+        let mut invalid = args.clone();
+        invalid[key] = value;
+        assert_eq!(
+            content(&client.tool(json!(2), "list_indexed_files", invalid))["error"],
+            "invalid_cursor"
+        );
+    }
+    let mut search = args.clone();
+    search["query"] = json!("hit");
+    assert_eq!(
+        content(&client.call(json!(3), search))["error"],
+        "invalid_cursor"
+    );
+    let second = content(&client.tool(json!(4), "list_indexed_files", args));
+    assert_eq!(
+        second["paths"],
+        json!(["Plugins/A.cpp", "ThirdParty/A.cpp"])
+    );
+    assert_eq!(second["hasMore"], false);
+    assert!(second.get("nextCursor").is_none());
+    client.close();
+}
+
+#[test]
+fn list_indexed_files_rejects_invalid_arguments() {
+    let mut client = Client::new();
+    let root = content(&client.call(json!(1), json!({"query":"one"})))["files"][0]["root"].clone();
+    for args in [
+        json!({}),
+        json!([root, "*.cpp", 10, "bad"]),
+        json!({"root":"  "}),
+        json!({"root":"unknown"}),
+        json!({"root":root,"query":"Tick"}),
+        json!({"root":root,"maxResponseBytes":8192}),
+        json!({"root":root,"limit":0}),
+        json!({"root":root,"limit":51}),
+        json!({"root":root,"filePattern":"["}),
+        json!({"root":root,"filePattern":"  "}),
+        json!({"root":root,"filePattern":null}),
+        json!({"root":root,"filePattern":"字".repeat(342)}),
+        json!({"root":root,"cursor":null}),
+    ] {
+        let reply = client.tool(json!(1), "list_indexed_files", args);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(content(&reply)["error"], "invalid_arguments");
+    }
+    client.close();
+}
+
+#[test]
+fn list_indexed_files_resumes_whole_paths_under_the_modern_frame_limit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().file_name().unwrap().to_str().unwrap();
+    let paths: Vec<_> = (0..40)
+        .map(|n| format!("{n:02}-{}.h", "目录".repeat(30)))
+        .collect();
+    for path in &paths {
+        fs::write(dir.path().join(path), "").unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    let mut client = Client::spawn(cmd, None);
+    let default = content(&client.tool(json!(1), "list_indexed_files", json!({"root":root})));
+    assert_eq!(default["paths"], json!(paths[..10]));
+    let mut request = json!({"jsonrpc":"2.0","id":"x".repeat(190),"method":"tools/call",
+        "params":{"name":"list_indexed_files","arguments":{"root":root,"limit":50},
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}});
+    let mut offset = 0;
+    loop {
+        client.write(&request);
+        let reply = client.read();
+        assert_eq!(reply["result"]["resultType"], "complete");
+        let page = content(&reply);
+        let count = page["paths"].as_array().unwrap().len();
+        assert!((1..paths.len()).contains(&count));
+        assert_eq!(page["paths"], json!(paths[offset..offset + count]));
+        offset += count;
+        assert_eq!(page["hasMore"], offset < paths.len());
+        if offset == paths.len() {
+            break;
+        }
+        request["params"]["arguments"]["cursor"] = page["nextCursor"].clone();
+    }
     client.close();
 }
 

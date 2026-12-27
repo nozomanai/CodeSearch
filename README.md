@@ -1,6 +1,6 @@
 # CodeSearch
 
-Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动。通过 MCP 的 `search_source` 定位命中，再用 [`read_source` 按行读取源码](#按行读取源码)或用 [`read_ranges` 批量读取多个区间](#批量读取多个区间)。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
+Rust 编写的本地代码搜索服务。指定项目和引擎目录后，进程自动建库、监听改动。通过 MCP 的 `search_source` 查关键词，或用 [`list_indexed_files` 按路径查文件](#按路径查文件)，再用 [`read_source` 按行读取源码](#按行读取源码)或用 [`read_ranges` 批量读取多个区间](#批量读取多个区间)。**索引和源码都以未压缩形式常驻内存，查询期间无需打开源码文件。** 不解析 C++，不依赖旧项目的索引、Python、编译数据库或数据库服务。客户端使用 stdio，无需开放端口。
 
 [架构与测试](docs/architecture.md) · [服务实测](research/mcp-results.json) · [早期方案调研](RESEARCH.md)
 
@@ -210,6 +210,35 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 ~~~
 
 每个文件只出现一次，以 `blocks` 代替 `matches`。`startLine` 和 `endLine` 包含首尾行，`text` 用 LF 分隔各行，末行为空时保留该空行。按页内从 1 开始的 `order` 排序可恢复跨文件命中顺序。`returnedMatches` 统计匹配行数。跨页可能重复边缘上下文，命中只计一次。翻页时保持 `format` 不变。长行仍可能裁剪，完整内容可用 `read_source` 读取。
+
+## 按路径查文件
+
+只知道文件名，或想确认某个 glob 是否覆盖了已收录的文件时，用 `list_indexed_files`。它只匹配当前快照中的路径，无需关键词，不扫描源码正文或磁盘。
+
+~~~json
+{
+  "name": "list_indexed_files",
+  "arguments": {
+    "root": "UnrealEngine-Angelscript",
+    "filePattern": "Engine/Source/Runtime/Engine/Private/WorldPartition/**WorldPartitionSubsystem.cpp",
+    "limit": 10
+  }
+}
+~~~
+
+~~~json
+{
+  "generation": 1,
+  "root": "UnrealEngine-Angelscript",
+  "paths": ["Engine/Source/Runtime/Engine/Private/WorldPartition/WorldPartitionSubsystem.cpp"],
+  "hasMore": false
+}
+~~~
+
+- `root` 必填，使用 `tools/list` 中的一个根别名。省略 `filePattern` 时按搜索顺序列出该根的全部已收录路径。glob 与 `search_source` 相同，兼容两种斜杠，忽略 ASCII 大小写，`*` 可跨目录。只知道文件名时可用 `**/WorldPartitionSubsystem.cpp`。
+- `limit` 为每页最多 1–50 条路径，默认 10。只想判断范围内是否有文件可设为 1。没有匹配文件时返回 `paths: []` 和 `hasMore: false`。`indexing` 和 `timeout` 表示查询未完成。
+- 每页完整响应上限为 4 KiB，路径不会截断。`hasMore` 为真时保持其他参数不变，传入 `cursor=nextCursor`。参数、索引代次或服务实例变化后，旧游标会返回 `invalid_cursor`。
+- 将 `paths` 中的原始相对路径填入 `read_source` 的 `file`，沿用返回的 `root`，并将 `generation` 填入 `expectedGeneration`。`updating: true` 表示快照可能已落后于最近的文件改动。
 
 ## 按行读取源码
 

@@ -6,7 +6,7 @@
 
 本轮以“同一张大世界地图中，玩家从 A 门传送至远处尚未加载的 B 门”为任务。用 MCP 追踪了源注册、运行时数据层、Cell 选择、异步加载、双端可见、传送、移动纠偏和取消回收。**最重要的业务结论是必须让服务器和拥有者客户端并行准备，并分别验证落点。** 只等客户端的 `IsStreamingCompleted()` 会同时遇到两种相反故障。源关闭时它可以立即成功。开启可见性事务后，如果服务器迟迟不加载目标关卡，它又可能一直无法成功。
 
-**本轮建议新增的三个 MCP 工具中，`read_ranges` 和 `index_info` 已实现，`list_indexed_files` 仍为提议。** 第 2.7 节列出了调用示例、返回字段、错误处理和验收条件。现有工具的扩展参数与命令行选项也单独列出，便于拆分开发任务。
+**本轮建议新增的三个 MCP 工具 `read_ranges`、`list_indexed_files` 和 `index_info` 均已实现。** 第 2.7 节列出了调用示例、返回字段、错误处理和验收条件。现有工具的扩展参数与命令行选项也单独列出，便于拆分开发任务。
 
 | 建议优先级 | 维护者可直接复现的现象 | 最小改动与验收目标 |
 | --- | --- | --- |
@@ -129,7 +129,7 @@
 
 用 `file="Engine/Config/BaseEngine.ini"` 查 `EnableServerStreaming` 得到 `not_in_index`。Git 确认路径受跟踪。当前 [默认扩展名](src/config.rs#L10) 不含 `ini`，`coverage` 没有告警也不能据此断定游戏使用 C++ 初始值。配置可能来自其他层级，本次没有推断具体项目的最终值。
 
-**建议**保留 [精确路径状态](src/search/mod.rs#L289)，为 glob 提供按需的 `scopeHasFiles`，或者提供 `list_indexed_files` 以便定位头文件、配置和同名实现。要基于快照路径独立判断，不能用关键词筛出的候选数替代范围大小。若检查超出预算则明确表示未知。已实现的 [`index_info`](README.md#查看索引信息) 可查看代次、根别名、构建版本、有效扩展名、排除规则和大小限制，复测结果见第 2.7 节。UE 配置可提供显式追加扩展名的选项，当前 `--extensions` 会替换整个列表。返回范围信息只描述索引，避免额外访问磁盘。
+**后续实现。** `search_source` 保留了[精确路径状态](src/search/mod.rs#L336)。对于 glob，可用 [`list_indexed_files`](README.md#按路径查文件) 和 `limit=1` 检查当前快照是否收录匹配路径。该判断独立于关键词，超时会明确报错。用 [`index_info`](README.md#查看索引信息) 可查看代次、根别名、构建版本、有效扩展名、排除规则和大小限制，复测结果见第 2.7 节。两个工具都只查询内存。UE 配置仍可考虑提供显式追加扩展名的选项，当前 `--extensions` 会替换整个列表。
 
 ### 2.5 多词长行预览
 
@@ -182,7 +182,7 @@
 
 ### 2.7 建议新增的 MCP 工具与参数
 
-**以下保留本轮的接口草案。** 本轮实测版本仅提供 `search_source` 和 `read_source`。后续已实现 [`read_ranges`](README.md#批量读取多个区间) 和 [`index_info`](README.md#查看索引信息)，`list_indexed_files` 仍为提议。示例代次沿用本次快照。真实调用应以当前服务返回的 `generation` 为准。
+**以下保留本轮的接口草案及后续复测结果。** 本轮实测版本仅提供 `search_source` 和 `read_source`。后续已实现 [`read_ranges`](README.md#批量读取多个区间)、[`list_indexed_files`](README.md#按路径查文件) 和 [`index_info`](README.md#查看索引信息)。示例代次沿用本次快照。真实调用应以当前服务返回的 `generation` 为准。
 
 | 建议新增工具 | 何时调用 | 第一版验收条件 |
 | --- | --- | --- |
@@ -230,7 +230,7 @@
 - **错误处理。** 参数格式不合法或代次已改变，整批返回 `invalid_arguments` 或 `stale_generation`。路径未收录时返回 `{"rangeId":2,"error":"not_in_index","rangeComplete":true}`，后续有效段继续。起点越界按段报告，终点超过 EOF 则返回实际终点，与单读一致。翻页期间变更区间顺序应触发 `invalid_cursor`。
 - **体积和正确性。** 对 6 个真实片段加上示例中的 `rangeId`、`rangeComplete` 和顶层 `hasMore=false`，按第 2.2 节的 `wire` 复算为 **3,139 字节**。第 2.3 节的 2,899 字节只计精简字段。两者均为离线估算。实现后应测实际 JSON-RPC 帧，并把批读各段与同代次 `read_source` 逐字节比较。
 
-#### 新工具 2 · `list_indexed_files` 按路径查文件
+#### 新工具 2 · `list_indexed_files` 按路径查文件（已实现）
 
 ~~~json
 {
@@ -243,7 +243,7 @@
 }
 ~~~
 
-建议只返回索引内的规范相对路径，可直接交给 `read_source`。沿用已有 glob 规则和稳定排序。以下为预期响应示意。
+工具只匹配指定根的快照路径，沿用搜索的 glob 规则和稳定排序。将返回的相对路径作为 `read_source` 的 `file`，同时传入 `root` 和对应的 `expectedGeneration`。以下为实测响应。
 
 ~~~json
 {
@@ -254,7 +254,9 @@
 }
 ~~~
 
-首次只查路径，不扫描源码正文。路径模式可省略，`limit` 建议与搜索一致。超出页预算时返回 `nextCursor`。若模式改为第 2.4 节的错误拼写，应得到 `paths=[]` 且 `hasMore=false`。超时不得伪装成空列表。只需要知道范围内有没有文件时，第一版也可先用本工具配合 `limit=1`，再根据使用频率决定是否内联到搜索接口。
+`root` 必填。省略 `filePattern` 时枚举该根的全部已收录路径，不扫描正文。`limit` 默认为 10，范围 1–50，只需判断范围内是否有文件时可设为 1。每页完整响应上限 4 KiB。`hasMore=true` 时保持其余参数不变，传入 `cursor=nextCursor` 续查。超时返回 `timeout`，不可当作空列表。
+
+**实现后复测。** 用 Release 版 stdio 和默认扩展名对完整的 `UnrealEngine-Angelscript` 根建库，关闭监听，共收录 179,860 个文件。上例只返回一个路径，用同一代次成功读回第 1631–1637 行。改用第 2.4 节的错误拼写 `**WorldPartitionSubSystemBad.cpp` 后得到 `paths=[]` 且 `hasMore=false`。在同一目录下分别使用 `*.cpp` 和 `**.cpp`，设 `limit=50`，两次均分 5 页返回相同的 153 个路径，顺序一致、无重复，包含子目录中的 `DataLayer/DataLayerManager.cpp`。
 
 #### 新工具 3 · `index_info` 查看索引范围（已实现）
 

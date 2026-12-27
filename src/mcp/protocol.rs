@@ -6,6 +6,7 @@ const SEARCH: &str = "search_source";
 const READ: &str = "read_source";
 const READ_RANGES: &str = "read_ranges";
 const INDEX_INFO: &str = "index_info";
+const LIST_FILES: &str = "list_indexed_files";
 const MODERN: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -114,7 +115,23 @@ fn definitions(roots: &[Root]) -> Value {
             "properties":{"root":{"type":"string","enum":names}}
         }
     });
-    let mut tools = vec![search, read, ranges, info];
+    let files = json!({
+        "name": LIST_FILES,
+        "description": "List indexed paths in one root in search order without reading source text. Omit filePattern to list all paths, or use a root-relative glob such as *WorldPartitionSubsystem.cpp (* spans directories). Use limit=1 to check a scope. Pass a returned path as file and generation as expectedGeneration to read_source. If hasMore, repeat unchanged arguments with cursor=nextCursor.",
+        "annotations": annotations,
+        "inputSchema": {
+            "type":"object", "additionalProperties":false, "required":["root"],
+            "properties":{
+                "root":{"type":"string","enum":names},
+                "filePattern":{"type":"string","minLength":1,"maxLength":search::MAX_PATH,
+                    "description":"Same glob as search_source. Ignores ASCII case and accepts either slash."},
+                "limit":{"type":"integer","minimum":1,"maximum":search::MAX_LIMIT,"default":search::DEFAULT_LIMIT,
+                    "description":"Maximum paths per page. A 4 KiB response budget also applies."},
+                "cursor":{"type":"string","maxLength":search::cursor::MAX_CURSOR}
+            }
+        }
+    });
+    let mut tools = vec![search, read, ranges, info, files];
     if roots.is_empty() {
         // An idle desktop owner still accepts handshakes. Empty enums are invalid.
         for tool in &mut tools {
@@ -129,6 +146,7 @@ pub(super) enum Request {
     Read(search::read::ReadRequest),
     ReadRanges(search::read::ranges::RangesRequest),
     IndexInfo(search::info::InfoRequest),
+    ListFiles(search::files::FilesRequest),
 }
 
 pub(super) struct Call {
@@ -244,6 +262,21 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
                 }
                 Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
+                Some(LIST_FILES) => {
+                    if !args.is_object()
+                        || args.get("filePattern").is_some_and(Value::is_null)
+                        || args.get("cursor").is_some_and(Value::is_null)
+                    {
+                        return Action::Reply(failure(
+                            &id,
+                            modern,
+                            SearchError::Invalid(
+                                "provide a root name and omit unset optional arguments",
+                            ),
+                        ));
+                    }
+                    serde_json::from_value(args).map(Request::ListFiles)
+                }
                 Some(INDEX_INFO) => {
                     if !args.is_object() {
                         return Action::Reply(failure(

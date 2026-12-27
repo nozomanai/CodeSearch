@@ -1,5 +1,6 @@
 //! Bounded, literal source search. No knowledge of stdio or the filesystem.
 pub(crate) mod cursor;
+pub(crate) mod files;
 pub(crate) mod info;
 mod lines;
 mod page;
@@ -7,7 +8,7 @@ pub(crate) mod read;
 
 use crate::{
     config::{Config, pattern_matcher},
-    index::{Filter, Snapshot},
+    index::{Candidates, Filter, Snapshot},
 };
 use cursor::{Cursor, Cursors};
 use globset::GlobMatcher;
@@ -255,10 +256,62 @@ fn file_locations(
 
 enum Scope {
     File(Vec<(usize, usize)>),
-    Broad {
-        root: Option<usize>,
-        glob: Option<GlobMatcher>,
-    },
+    Broad(PathScope),
+}
+
+struct PathScope {
+    root: Option<usize>,
+    glob: Option<GlobMatcher>,
+}
+
+impl PathScope {
+    fn new(root: Option<usize>, pattern: Option<&str>) -> Result<Self, SearchError> {
+        let glob = pattern
+            .map(pattern_matcher)
+            .transpose()
+            .map_err(|_| SearchError::Invalid("invalid filePattern glob"))?;
+        Ok(Self { root, glob })
+    }
+
+    /// With no content filters, enumerate every indexed path in search order.
+    fn visit(
+        &self,
+        snapshot: &Snapshot,
+        position: Cursor,
+        filters: Option<&[Filter]>,
+        budget: &Budget<'_>,
+        mut visit: impl FnMut(usize, usize) -> Result<Option<Cursor>, SearchError>,
+    ) -> Result<Option<Cursor>, SearchError> {
+        for (si, segment) in snapshot.segments.iter().enumerate().skip(position.segment) {
+            budget.check()?;
+            if self.root.is_some_and(|r| r != segment.root()) {
+                continue;
+            }
+            let from = if si == position.segment {
+                position.file
+            } else {
+                0
+            };
+            let candidates = match filters {
+                Some(filters) => segment.candidates_any(filters, from),
+                None => Candidates::All(from..segment.docs.len()),
+            };
+            for id in candidates {
+                budget.check()?;
+                if self
+                    .glob
+                    .as_ref()
+                    .is_some_and(|g| !g.is_match(segment.docs[id].key.path.as_ref()))
+                {
+                    continue;
+                }
+                if let Some(next) = visit(si, id)? {
+                    return Ok(Some(next));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Scope {
@@ -277,18 +330,12 @@ impl Scope {
             return file_locations(snapshot, root, &file.replace('\\', "/"), budget)
                 .map(Self::File);
         }
-        let glob = request
-            .file_pattern
-            .as_ref()
-            .map(|p| pattern_matcher(p))
-            .transpose()
-            .map_err(|_| SearchError::Invalid("invalid filePattern glob"))?;
-        Ok(Self::Broad { root, glob })
+        PathScope::new(root, request.file_pattern.as_deref()).map(Self::Broad)
     }
 
     fn status(&self) -> Option<ScopeStatus> {
         match self {
-            Self::Broad { .. } => None,
+            Self::Broad(_) => None,
             Self::File(files) => Some(match files.len() {
                 0 => ScopeStatus::NotInIndex,
                 1 => ScopeStatus::Indexed,
@@ -363,36 +410,8 @@ impl Scan<'_> {
                     }
                 }
             }
-            Scope::Broad { root, glob } => {
-                for (si, segment) in self
-                    .snapshot
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .skip(position.segment)
-                {
-                    budget.check()?;
-                    if root.is_some_and(|r| r != segment.root()) {
-                        continue;
-                    }
-                    let from = if si == position.segment {
-                        position.file
-                    } else {
-                        0
-                    };
-                    for id in segment.candidates_any(&self.filters, from) {
-                        budget.check()?;
-                        if glob
-                            .as_ref()
-                            .is_some_and(|g| !g.is_match(segment.docs[id].key.path.as_ref()))
-                        {
-                            continue;
-                        }
-                        if let Some(next) = visit(si, id)? {
-                            return Ok(Some(next));
-                        }
-                    }
-                }
+            Scope::Broad(scope) => {
+                return scope.visit(self.snapshot, position, Some(&self.filters), budget, visit);
             }
         }
         Ok(None)
