@@ -25,12 +25,13 @@ fn versions() -> Vec<&'static str> {
 fn definitions(roots: &[Root]) -> Value {
     // Clients can cache the schema while the panel is offline or idle.
     // Omit the enum until the host can supply actual root names.
-    let mut root = json!({"type":"string"});
+    let root_hint = "Use a root alias from tools/list. If the alias is unknown, retry with a value from availableRoots. Absolute paths are not accepted.";
+    let mut root = json!({"type":"string","description":root_hint});
     if !roots.is_empty() {
         root["enum"] = json!(roots.iter().map(|r| &r.name).collect::<Vec<_>>());
     }
     let mut search_root = root.clone();
-    search_root["description"] = json!("Optional root name. Omit to search all.");
+    search_root["description"] = json!(format!("{root_hint} Omit to search all roots."));
     let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
     let guard_hint = if cfg!(feature = "cpp-guards") {
         " On C++ hits, guardLines lists possible enclosing directives by line, including earlier branches. Check them with read_source or read_ranges using expectedGeneration. Verify target build flags, branches inside functions and wrapper macro definitions, which can remove calls or fields. Missing guardLines does not establish unconditional compilation."
@@ -121,7 +122,7 @@ fn definitions(roots: &[Root]) -> Value {
     });
     let info = json!({
         "name": INDEX_INFO,
-        "description": "Inspect a root's index status, generation, server version, build commit and effective file rules without scanning disk. Generation and global coverage are null until ready. If rulesTruncated, the rule lists are incomplete. Use search_source with file to check a specific path.",
+        "description": "Inspect a root's index status, generation, server version, build commit and effective file rules without scanning disk. Find root aliases in tools/list or in availableRoots when a root is unknown. Generation and global coverage are null until ready. If rulesTruncated, the rule lists are incomplete. Use search_source with file to check a specific path.",
         "annotations": annotations,
         "inputSchema": {
             "type":"object", "additionalProperties":false, "required":["root"],
@@ -189,7 +190,7 @@ pub(super) fn tool_result(id: &Value, modern: bool, text: String, failed: bool) 
     )
 }
 
-pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
+pub(super) fn failure(id: &Value, modern: bool, err: SearchError, roots: &[Root]) -> Value {
     let code = match err {
         SearchError::Building => "indexing",
         SearchError::Timeout => "timeout",
@@ -197,16 +198,38 @@ pub(super) fn failure(id: &Value, modern: bool, err: SearchError) -> Value {
         SearchError::Ambiguous => "ambiguous",
         SearchError::StaleGeneration => "stale_generation",
         SearchError::Cursor => "invalid_cursor",
-        SearchError::Invalid(_) => "invalid_arguments",
+        SearchError::Invalid(_) | SearchError::UnknownRoot => "invalid_arguments",
         SearchError::Unavailable | SearchError::Inactive => "unavailable",
         SearchError::Cancelled => "cancelled",
         SearchError::TooLarge => "response_too_large",
     };
     let mut body = json!({"error":code,"message":err.to_string()});
-    if matches!(err, SearchError::Building) {
-        body["retryAfterMs"] = json!(1000);
+    match err {
+        SearchError::Building => body["retryAfterMs"] = json!(1000),
+        SearchError::UnknownRoot => add_root_aliases(&mut body, id, modern, roots),
+        _ => {}
     }
     tool_result(id, modern, body.to_string(), true)
+}
+
+fn add_root_aliases(body: &mut Value, id: &Value, modern: bool, roots: &[Root]) {
+    // Measure the actual envelope, including the request id, metadata and newline.
+    // Errors stay within 4 KiB even when the caller requested a larger page.
+    let fitting = |body: &Value| {
+        let frame = tool_result(id, modern, body.to_string(), true);
+        let mut left = search::ResponseBudget::DEFAULT.bytes() - frame.to_string().len() - 1;
+        search::fitting_strings(roots.iter().map(|r| &r.name), &mut left)
+    };
+    body["availableRoots"] = json!([]);
+    body["rootsTruncated"] = json!(false);
+    let mut aliases = fitting(body);
+    if aliases.len() < roots.len() {
+        body["rootsTruncated"] = json!(true);
+        body["message"] =
+            json!("Unknown root. Refresh tools/list for all configured root aliases.");
+        aliases = fitting(body);
+    }
+    body["availableRoots"] = json!(aliases);
 }
 
 fn discovery(id: &Value, modern: bool, mut data: Value) -> Value {
@@ -277,14 +300,12 @@ pub(super) fn dispatch(mut input: Value) -> Action {
         "ping" => json!({}),
         "tools/list" => return Action::List { id, modern },
         "tools/call" => {
+            let invalid =
+                |message| Action::Reply(failure(&id, modern, SearchError::Invalid(message), &[]));
             let args = input["params"]["arguments"].take();
             let parsed = match input["params"]["name"].as_str() {
                 Some(SEARCH) if args.get("query").is_some() && args.get("queries").is_some() => {
-                    return Action::Reply(failure(
-                        &id,
-                        modern,
-                        SearchError::Invalid("provide exactly one of query or queries"),
-                    ));
+                    return invalid("provide exactly one of query or queries");
                 }
                 Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
@@ -293,23 +314,13 @@ pub(super) fn dispatch(mut input: Value) -> Action {
                         || args.get("filePattern").is_some_and(Value::is_null)
                         || args.get("cursor").is_some_and(Value::is_null)
                     {
-                        return Action::Reply(failure(
-                            &id,
-                            modern,
-                            SearchError::Invalid(
-                                "provide a root name and omit unset optional arguments",
-                            ),
-                        ));
+                        return invalid("provide a root name and omit unset optional arguments");
                     }
                     serde_json::from_value(args).map(Request::ListFiles)
                 }
                 Some(INDEX_INFO) => {
                     if !args.is_object() {
-                        return Action::Reply(failure(
-                            &id,
-                            modern,
-                            SearchError::Invalid("provide an object with a root name"),
-                        ));
+                        return invalid("provide an object with a root name");
                     }
                     serde_json::from_value(args).map(Request::IndexInfo)
                 }
@@ -323,13 +334,9 @@ pub(super) fn dispatch(mut input: Value) -> Action {
                         || args.get("expectedGeneration").is_some_and(Value::is_null)
                         || args.get("cursor").is_some_and(Value::is_null)
                     {
-                        return Action::Reply(failure(
-                            &id,
-                            modern,
-                            SearchError::Invalid(
-                                "provide an array of range objects and omit unset optional arguments",
-                            ),
-                        ));
+                        return invalid(
+                            "provide an array of range objects and omit unset optional arguments",
+                        );
                     }
                     serde_json::from_value(args).map(Request::ReadRanges)
                 }

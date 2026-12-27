@@ -436,7 +436,7 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
     q.file = Some("../Engine/Runtime/F.cpp".into());
     assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 0);
     q.root = Some("unknown".into());
-    assert!(svc.search(q).is_err());
+    assert!(matches!(svc.search(q), Err(SearchError::UnknownRoot)));
 }
 
 #[test]

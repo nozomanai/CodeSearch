@@ -16,20 +16,37 @@ use std::{
 fn panel_bridge_survives_late_start_restart_and_root_changes() {
     let name = format!("panel-test-{}", std::process::id());
     let mut bridge = Command::new(env!("CARGO_BIN_EXE_codesearch-panel"))
-        .args(["connect", &name]).stdin(Stdio::piped()).stdout(Stdio::piped())
-        .spawn().unwrap();
+        .args(["connect", &name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = bridge.stdin.take().unwrap();
     let output = BufReader::new(bridge.stdout.take().unwrap());
     let (tx, rx) = mpsc::channel();
     let reader = thread::spawn(move || {
         for line in output.lines() {
             let line = line.unwrap();
-            if tx.send(serde_json::from_str::<Value>(&line).unwrap()).is_err() { break; }
+            if tx
+                .send(serde_json::from_str::<Value>(&line).unwrap())
+                .is_err()
+            {
+                break;
+            }
         }
     });
-    let mut rpc = |method: &str| {
-        writeln!(input, "{}", json!({"jsonrpc":"2.0", "id":9, "method":method,
-            "params":{"name":"search_source","arguments":{"query":"SharedMarker"}}})).unwrap();
+    let mut rpc = |method: &str, root: Option<&str>| {
+        let mut args = json!({"query":"SharedMarker"});
+        if let Some(root) = root {
+            args["root"] = json!(root);
+        }
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":9, "method":method,
+            "params":{"name":"search_source","arguments":args}})
+        )
+        .unwrap();
         input.flush().unwrap();
         let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(reply["id"], 9);
@@ -39,43 +56,62 @@ fn panel_bridge_survives_late_start_restart_and_root_changes() {
                 assert_eq!(result["tools"].as_array().unwrap().len(), 5);
                 result["tools"][0]["inputSchema"]["properties"]["root"]["enum"].clone()
             }
-            "tools/call" => serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            "tools/call" => {
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+            }
             _ => result.clone(),
         }
     };
+    let check_unavailable = |error: Value| {
+        assert_eq!(error["error"], "unavailable");
+        assert!(error.get("availableRoots").is_none());
+        assert!(error.get("rootsTruncated").is_none());
+    };
     // Codex can finish discovery long before the UI creates its pipe.
-    assert_eq!(rpc("initialize")["serverInfo"]["name"], "codesearch");
-    assert_eq!(rpc("tools/list"), Value::Null);
-    assert_eq!(rpc("tools/call")["error"], "unavailable");
-    assert_eq!(rpc("ping"), json!({}));
+    assert_eq!(rpc("initialize", None)["serverInfo"]["name"], "codesearch");
+    assert_eq!(rpc("tools/list", None), Value::Null);
+    check_unavailable(rpc("tools/call", Some("unknown")));
+    assert_eq!(rpc("ping", None), json!({}));
 
     let host = LocalHost::bind(&name).unwrap();
     assert!(host.is_running());
     assert!(LocalHost::bind(&name).is_err());
-    assert_eq!(rpc("tools/list"), Value::Null);
-    assert_eq!(rpc("tools/call")["error"], "unavailable");
+    assert_eq!(rpc("tools/list", None), Value::Null);
+    check_unavailable(rpc("tools/call", Some("unknown")));
     assert_eq!(host.clients(), 1);
     drop(host);
-    assert_eq!(rpc("tools/call")["error"], "unavailable");
-    assert_eq!(rpc("tools/list"), Value::Null);
+    check_unavailable(rpc("tools/call", Some("unknown")));
+    assert_eq!(rpc("tools/list", None), Value::Null);
 
     let host = LocalHost::bind(&name).unwrap();
     let root = tempfile::tempdir().unwrap();
-    for (name, body, expected) in [("Project", "SharedMarker", 1), ("引擎", "other", 0)] {
+    let shared = root.path().join("Shared");
+    fs::create_dir(&shared).unwrap();
+    for (name, body, expected, stale) in [
+        ("Project", "SharedMarker", 1, "unknown"),
+        ("引擎", "other", 0, "Project"),
+    ] {
         let path = root.path().join(name);
         fs::create_dir(&path).unwrap();
         fs::write(path.join("game.cpp"), body).unwrap();
-        let service = Arc::new(Service::start(Config::new(vec![path], vec![]).unwrap()).unwrap());
+        let config = Config::new(vec![path], vec![shared.clone()]).unwrap();
+        let service = Arc::new(Service::start(config).unwrap());
         service.wait_ready(Duration::from_secs(5)).unwrap();
         let weak = Arc::downgrade(&service);
         host.set_service(Some(service.clone()));
         // A cached offline schema must allow the first search without a fresh handshake.
-        assert_eq!(rpc("tools/call")["returnedMatches"], expected);
-        assert_eq!(rpc("tools/list"), json!([name]));
+        let error = rpc("tools/call", Some(stale));
+        assert_eq!(error["error"], "invalid_arguments");
+        assert_eq!(error["availableRoots"], json!([name, "Shared"]));
+        assert_eq!(error["rootsTruncated"], false);
+        let alias = error["availableRoots"][0].as_str().unwrap();
+        assert_eq!(rpc("tools/call", Some(alias))["returnedMatches"], expected);
+        assert_eq!(rpc("tools/call", None)["returnedMatches"], expected);
+        assert_eq!(rpc("tools/list", None), error["availableRoots"]);
         host.set_service(None);
         service.shutdown();
         drop(service);
-        assert_eq!(rpc("tools/call")["error"], "unavailable");
+        check_unavailable(rpc("tools/call", Some(name)));
         assert!(weak.upgrade().is_none());
     }
     drop(input);

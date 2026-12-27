@@ -135,6 +135,23 @@ args = ["connect", "desktop"]
 
 `cargo build --locked --release` 也可独立构建，产物位于 `target/release`。`index` 和 `search` 都会在退出时释放内存，`search` 不发放跨进程游标。**连续检索请复用 MCP 会话**，避免每条搜索都重新建库。
 
+## 选择根别名
+
+调用 `tools/list`，在任一工具的 `inputSchema.properties.root.enum` 中查看当前索引的别名。将选中的别名填入 `root`，例如 `Game-2`。别名通常取目录末级名称，按项目在前、引擎在后的配置顺序排列，同名时依次追加 `-2`、`-3`。只有 `search_source` 可以省略 `root` 搜索全部根。
+
+如果客户端缓存了离线时的工具列表，或切换索引后仍使用旧别名，五个工具都能在遇到未知根时提示当前别名。例如误把完整目录路径传给 `index_info` 时，`result.content[0].text` 中的错误详情如下。
+
+~~~json
+{
+  "error": "invalid_arguments",
+  "message": "Unknown root. Retry with a configured root alias.",
+  "availableRoots": ["Game", "Game-2", "引擎"],
+  "rootsTruncated": false
+}
+~~~
+
+从 `availableRoots` 选择别名即可重试，无需先搜到文件。错误只列别名，不回显绝对路径。整帧上限为 4 KiB，即使请求了更大的结果页也只返回放得下的完整别名。`rootsTruncated: true` 时，重新调用 `tools/list` 获取完整列表。共享服务离线或面板没有活动索引时，`root` 省略枚举，工具调用返回 `unavailable`，上线后可在原会话重试。
+
 ## 搜索接口
 
 调用 `search_source` 时，可以从限定名开始，或者在特定目录按整词查找。以下分别是两次工具调用的 `arguments`。
@@ -153,7 +170,7 @@ args = ["connect", "desktop"]
 | `queries` | 1–8 个字面量的数组，每项限制同 `query`。匹配任意一项即可，共用大小写、整词、路径及分页参数 |
 | `caseSensitive` | 默认 `true`。设为 `false` 折叠 ASCII 大小写 |
 | `wholeWord` | 默认 `false`。设为 `true` 要求匹配两侧都不是 `[a-zA-Z0-9_]`，可排除 `TickComponent` 中的 `Tick` |
-| `root` | 默认全部。根目录末级名称，同名追加 `-2` 等，具体可查 `tools/list` |
+| `root` | 默认搜索全部根。限定范围时使用[根别名](#选择根别名) |
 | `file` / `filePattern` | 二选一。根目录下的精确相对路径或 glob，路径兼容两种斜杠，忽略 ASCII 大小写，`*` 可跨目录 |
 | `limit` | 每页最多 1–50 条命中，默认 10 条。达到字节预算时会提前分页 |
 | `maxResponseBytes` | 每页完整响应的字节上限，含 JSON-RPC 外层、转义和末尾换行。只接受整数 `4096`（默认）、`8192` 或 `16384`，其他值返回 `invalid_arguments` |
@@ -361,7 +378,7 @@ C++ 搜索扩展会在 `files[].matches[]` 和 `files[].blocks[].hits[]` 的每�
 | `rulesTruncated` | 响应限制为 4 KiB。超出预算或含绝对路径等无法公开的规则时，只返回可展示的完整条目并标记 `true`。此时不能据列表缺项判断收录范围 |
 | `coverage`、`coverageScope` | `global` 表示所有根合计的 `unreadable`、`tooLarge`、`binary` 和 `lossy`，包括零值。没有可读快照时，`generation` 和 `coverage` 均为 `null` |
 
-默认收录 `ini`、`uproject` 和 `uplugin`。例如，要核实 `Engine/Config/BaseEngine.ini` 是否已收录，可在 `search_source` 中指定相同的 `root` 和精确的 `file`，查看 [`scopeStatus`](#精确路径的收录状态)。未知根或额外参数返回 `invalid_arguments`，桌面面板没有活动索引时返回 `unavailable`。
+默认收录 `ini`、`uproject` 和 `uplugin`。例如，要核实 `Engine/Config/BaseEngine.ini` 是否已收录，可在 `search_source` 中指定相同的 `root` 和精确的 `file`，查看 [`scopeStatus`](#精确路径的收录状态)。未知根或额外参数返回 `invalid_arguments`，仅未知根附带[可用别名](#选择根别名)。
 
 ## 收录范围
 

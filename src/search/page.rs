@@ -146,6 +146,27 @@ pub(super) fn wire_bytes(item: &impl Serialize) -> usize {
         .len()
 }
 
+/// Fill an already budgeted empty JSON array with a prefix of whole strings.
+pub(crate) fn fitting_strings<'a>(
+    strings: impl Iterator<Item = &'a String>,
+    left: &mut usize,
+) -> Vec<&'a str> {
+    let mut items = Vec::new();
+    for item in strings {
+        if item.len() > *left {
+            break;
+        }
+        // Remove the standalone MCP text quotes and include array separators.
+        let cost = wire_bytes(item) - 2 + usize::from(!items.is_empty());
+        if cost > *left {
+            break;
+        }
+        *left -= cost;
+        items.push(item.as_str());
+    }
+    items
+}
+
 fn snippet(line: &str, at: usize, length: usize) -> String {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.len() <= SNIPPET {

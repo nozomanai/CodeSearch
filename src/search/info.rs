@@ -1,5 +1,7 @@
 //! Describe the active configuration even before the first snapshot is ready.
-use super::{ResponseBudget, SearchError, page::wire_bytes, root_id, validate_path};
+use super::{
+    ResponseBudget, SearchError, fitting_strings, page::wire_bytes, root_id, validate_path,
+};
 use crate::{Config, Coverage, IndexStatus};
 use serde::{Deserialize, Serialize};
 
@@ -75,32 +77,15 @@ pub(crate) fn run(
         .checked_sub(wire_bytes(&info))
         .ok_or(SearchError::TooLarge)?;
     let (patterns, withheld) = config.exclude_patterns();
-    info.extensions = fitting_rules(config.extensions.iter(), &mut left);
-    info.excluded_dirs = fitting_rules(config.excluded_dirs.iter(), &mut left);
-    info.exclude_patterns = fitting_rules(patterns.iter(), &mut left);
+    info.extensions = fitting_strings(config.extensions.iter(), &mut left);
+    info.excluded_dirs = fitting_strings(config.excluded_dirs.iter(), &mut left);
+    info.exclude_patterns = fitting_strings(patterns.iter(), &mut left);
     info.rules_truncated = withheld
         || info.extensions.len() < config.extensions.len()
         || info.excluded_dirs.len() < config.excluded_dirs.len()
         || info.exclude_patterns.len() < patterns.len();
     debug_assert!(wire_bytes(&info) <= limit);
     Ok(info)
-}
-
-fn fitting_rules<'a>(rules: impl Iterator<Item = &'a String>, left: &mut usize) -> Vec<&'a str> {
-    let mut items = Vec::new();
-    for item in rules {
-        if item.len() > *left {
-            break;
-        }
-        // Remove the standalone MCP text quotes and include array separators.
-        let cost = wire_bytes(item) - 2 + usize::from(!items.is_empty());
-        if cost > *left {
-            break;
-        }
-        *left -= cost;
-        items.push(item.as_str());
-    }
-    items
 }
 
 #[cfg(test)]

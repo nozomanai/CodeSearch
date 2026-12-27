@@ -825,6 +825,64 @@ fn list_indexed_files_resumes_whole_paths_under_the_modern_frame_limit() {
 }
 
 #[test]
+fn unknown_root_lists_retryable_aliases_for_every_tool_even_without_hits() {
+    let dir = tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
+    cmd.arg("--no-watch");
+    for (flag, path) in [
+        ("--project-root", "first/Game"),
+        ("--project-root", "second/Game"),
+        ("--engine-root", "引擎"),
+        ("--engine-root", "third/Game"),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(&path).unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    let mut client = Client::spawn(cmd, None);
+    let aliases = json!(["Game", "Game-2", "引擎", "Game-3"]);
+    let miss = content(&client.call(json!(1), json!({"query":"absent"})));
+    assert_eq!(miss["returnedMatches"], 0);
+    assert!(miss.get("availableRoots").is_none());
+
+    let range = json!({"file":"Game.cpp","startLine":1,"endLine":1});
+    let batch = json!({"ranges":[range]});
+    for (name, mut args) in [
+        ("index_info", json!({})),
+        ("list_indexed_files", json!({})),
+        ("search_source", json!({"query":"absent"})),
+        ("read_source", range),
+        ("read_ranges", batch),
+    ] {
+        args["root"] = json!(dir.path().join("first/Game"));
+        let reply = client.tool(json!(name), name, args);
+        assert_eq!(reply["result"]["isError"], true, "{name}");
+        assert_eq!(
+            content(&reply),
+            json!({
+                "error":"invalid_arguments",
+                "message":"Unknown root. Retry with a configured root alias.",
+                "availableRoots":aliases,
+                "rootsTruncated":false
+            }),
+            "{name}"
+        );
+    }
+    client.write(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    let list = client.read();
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let root = &tool["inputSchema"]["properties"]["root"];
+        assert_eq!(root["enum"], aliases);
+        assert!(root["description"].as_str().unwrap().contains("alias"));
+    }
+    for alias in aliases.as_array().unwrap() {
+        let info = client.tool(json!(3), "index_info", json!({"root":alias}));
+        assert_eq!(content(&info)["root"], *alias);
+    }
+    client.close();
+}
+
+#[test]
 fn index_info_reports_effective_rules_and_global_snapshot_coverage() {
     let dir = tempdir().unwrap();
     let game = dir.path().join("Game");
@@ -922,13 +980,14 @@ fn index_info_rejects_invalid_arguments_and_hides_non_relative_patterns() {
         json!({"root":null}),
         json!({"root":42}),
         json!({"root":"  "}),
-        json!({"root":"unknown"}),
-        json!({"root":dir.path()}),
         json!({"root":root,"cursor":"unexpected"}),
     ] {
         let reply = client.tool(json!(1), "index_info", args);
         assert_eq!(reply["result"]["isError"], true);
-        assert_eq!(content(&reply)["error"], "invalid_arguments");
+        let error = content(&reply);
+        assert_eq!(error["error"], "invalid_arguments");
+        assert!(error.get("availableRoots").is_none());
+        assert!(error.get("rootsTruncated").is_none());
     }
     let info = content(&client.tool(json!(2), "index_info", json!({"root":root})));
     assert_eq!(

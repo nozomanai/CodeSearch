@@ -134,7 +134,7 @@ impl<W: Write> Connection<W> {
             });
         let response = match result {
             Ok(text) => tool_result(&id, modern, text?, false),
-            Err(err) => failure(&id, modern, err),
+            Err(err) => failure(&id, modern, err, service.map_or(&[], Service::roots)),
         };
         self.pending.lock().expect("requests lock").remove(&id);
         if !job.cancelled.load(Ordering::Relaxed) {
@@ -253,6 +253,39 @@ mod tests {
                 }
                 frame.clear();
             }
+        }
+    }
+
+    #[test]
+    fn unknown_root_fits_whole_escaped_aliases_in_the_actual_frame() {
+        let roots: Vec<_> = (0..80)
+            .map(|n| crate::Root {
+                name: format!("{n}-{}", "目录\"\\\t".repeat(8)),
+                path: "private".into(),
+                engine: false,
+            })
+            .collect();
+        let id = json!("x".repeat(190));
+        for modern in [false, true] {
+            let mut reply = failure(&id, modern, SearchError::UnknownRoot, &roots);
+            assert!(reply.to_string().len() < 4096);
+            assert_eq!(reply["result"]["isError"], true);
+            let text = &mut reply["result"]["content"][0]["text"];
+            let mut body: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
+            assert_eq!(body["error"], "invalid_arguments");
+            assert_eq!(body["rootsTruncated"], true);
+            assert!(body["message"].as_str().unwrap().contains("tools/list"));
+            assert!(!body.to_string().contains("private"));
+            let aliases = body["availableRoots"].as_array_mut().unwrap();
+            let count = aliases.len();
+            assert!((1..roots.len()).contains(&count));
+            for (alias, root) in aliases.iter().zip(&roots) {
+                assert_eq!(alias, &root.name);
+            }
+            // Even one more complete alias would overflow once the newline is included.
+            aliases.push(json!(roots[count].name));
+            *text = json!(body.to_string());
+            assert!(reply.to_string().len() >= 4096);
         }
     }
 

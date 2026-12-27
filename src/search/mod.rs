@@ -16,6 +16,7 @@ use extensions::FileExtension;
 use globset::GlobMatcher;
 use lines::Matcher;
 use page::PageBuilder;
+pub(crate) use page::fitting_strings;
 pub use page::{Block, BlockHit, FileHits, Line, Page, ResponseBudget, ScopeStatus};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -183,15 +184,15 @@ fn root_id(config: &Config, name: &str) -> Result<usize, SearchError> {
         .roots
         .iter()
         .position(|r| r.name.eq_ignore_ascii_case(name))
-        .ok_or(SearchError::Invalid(
-            "unknown root; see tools/list for configured root names",
-        ))
+        .ok_or(SearchError::UnknownRoot)
 }
 
 #[derive(Debug, Error)]
 pub enum SearchError {
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("Unknown root. Retry with a configured root alias.")]
+    UnknownRoot,
     #[error("Invalid or stale cursor. Restart with the same arguments and no cursor.")]
     Cursor,
     #[error(
