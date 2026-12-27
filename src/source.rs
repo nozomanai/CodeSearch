@@ -560,6 +560,30 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn ignored_subtrees_are_pruned_before_cataloguing_directories() {
+        let tmp = tempdir().unwrap();
+        let config = Config::new(vec![tmp.path().into()], vec![])
+            .unwrap()
+            .exclude(&["Source/Legacy".into()])
+            .unwrap();
+        let root = &config.roots[0].path;
+        for dir in [
+            "Content/Deep",
+            "Source/ThirdParty/Deep",
+            "Source/Legacy/Deep",
+            "Source/Keep",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let mut scan = Scan::default();
+        scan.walk(&config, 0, root, &Progress::default());
+        assert_eq!(
+            scan.directories,
+            BTreeSet::from([root.clone(), root.join("Source"), root.join("Source/Keep")])
+        );
+    }
+
+    #[test]
     fn parent_notifications_do_not_rescan_siblings_or_other_roots() {
         let game = tempdir().unwrap();
         let engine = tempdir().unwrap();
@@ -600,7 +624,10 @@ mod tests {
     #[test]
     fn directory_moves_cover_all_tiers_and_preserve_similar_prefixes() {
         let tmp = tempdir().unwrap();
-        let config = Config::new(vec![tmp.path().into()], vec![]).unwrap();
+        let config = Config::new(vec![tmp.path().into()], vec![])
+            .unwrap()
+            .ignore_rules(crate::IgnoreRules::empty())
+            .unwrap();
         let root = &config.roots[0].path;
         let from = root.join("Game");
         let to = root.join("Renamed");

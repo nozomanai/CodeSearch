@@ -1,4 +1,6 @@
-use codesearch::{Config, ScopeStatus, SearchError, SearchFormat, SearchRequest, Service};
+use codesearch::{
+    Config, IgnoreRules, ScopeStatus, SearchError, SearchFormat, SearchRequest, Service,
+};
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 use tempfile::{TempDir, tempdir};
 
@@ -169,6 +171,13 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
         "Source/Game.cpp",
         "Plugins/P/Source/F.h",
         "ThirdParty/F.cpp",
+        "Content/Skip.cpp",
+        "Plugins/P/cOnTeNt/Skip.h",
+        "Plugins/P/Source/THIRDPARTY/Skip.h",
+        "generated.h",
+        "Actor.generated.h",
+        "Source/GENERATED.H",
+        "Source/Actor.GeNeRaTeD.H",
         "Intermediate/X.generated.h",
         "Binaries/X.cpp",
         "Saved/X.cpp",
@@ -180,6 +189,7 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
         write(&game, path, "FindMe");
     }
     write(&engine, "Runtime/F.cpp", "FindMe");
+    write(&engine, "Source/ThirdParty/Other.cpp", "FindMe");
     let cfg = Config::new(vec![game], vec![engine])
         .unwrap()
         .exclude(&["Foo/**".into()])
@@ -189,16 +199,11 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
     let p = svc.search(q.clone()).unwrap();
     assert_eq!(
         p.files.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
-        [
-            "Source/Game.cpp",
-            "Plugins/P/Source/F.h",
-            "Runtime/F.cpp",
-            "ThirdParty/F.cpp"
-        ]
+        ["Source/Game.cpp", "Plugins/P/Source/F.h", "Runtime/F.cpp"]
     );
     q.root = Some("Game".into());
     q.file_pattern = Some("**\\*.CPP".into());
-    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 2);
+    assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 1);
     q.file = Some("source\\game.cpp".into());
     assert!(matches!(
         svc.search(q.clone()),
@@ -210,6 +215,60 @@ fn scope_order_and_discovery_pruning_are_deterministic() {
     assert_eq!(svc.search(q.clone()).unwrap().returned_matches, 0);
     q.root = Some("unknown".into());
     assert!(svc.search(q).is_err());
+}
+
+#[test]
+fn ignore_overrides_are_exact_and_can_restore_default_exclusions() {
+    let dir = tempdir().unwrap();
+    for path in [
+        "Content/Asset.h",
+        "Source/ThirdParty/Vendor.h",
+        "Actor.generated.h",
+        "ContentTools/Asset.h",
+        "Source/ThirdPartyExtra/Type.h",
+        "HandGenerated.h",
+        "Source/Cache/Test.cpp",
+        "Plugins/P/Debug.h",
+        ".git/Hidden.h",
+    ] {
+        write(dir.path(), path, "Marker");
+    }
+    let paths = |cfg| {
+        start(cfg)
+            .search(SearchRequest::new("Marker"))
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<BTreeSet<_>>()
+    };
+    let cfg = Config::new(vec![dir.path().into()], vec![]).unwrap();
+    let rules = IgnoreRules {
+        directories: vec!["cache".into()],
+        patterns: vec![r"Plugins\**\Debug.h".into()],
+    };
+    let expected = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(
+        paths(cfg.clone()),
+        expected(&[
+            "ContentTools/Asset.h",
+            "Source/ThirdPartyExtra/Type.h",
+            "HandGenerated.h",
+            "Source/Cache/Test.cpp",
+            "Plugins/P/Debug.h",
+        ])
+    );
+    assert_eq!(
+        paths(cfg.ignore_rules(rules).unwrap()),
+        expected(&[
+            "Content/Asset.h",
+            "Source/ThirdParty/Vendor.h",
+            "Actor.generated.h",
+            "ContentTools/Asset.h",
+            "Source/ThirdPartyExtra/Type.h",
+            "HandGenerated.h",
+        ])
+    );
 }
 
 #[test]
@@ -464,7 +523,14 @@ fn paging_preserves_priority_across_roots_and_duplicate_directory_names() {
         write(folder, "ThirdParty/same.cpp", "Find");
     }
     write(&game, "Plugins/extra.cpp", "Find");
-    let svc = start(Config::new(vec![game], vec![engine]).unwrap());
+    let mut rules = IgnoreRules::default();
+    rules.directories.retain(|name| name != "ThirdParty");
+    let svc = start(
+        Config::new(vec![game], vec![engine])
+            .unwrap()
+            .ignore_rules(rules)
+            .unwrap(),
+    );
     assert_eq!(svc.roots()[1].name, "Sources-2");
     let stats = svc.wait_ready(Duration::ZERO).unwrap();
     assert_eq!(stats.segments, 5);

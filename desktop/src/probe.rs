@@ -41,6 +41,8 @@ pub enum Output {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Extensions,
+    IgnoreDirs,
+    IgnorePatterns,
     Query,
     Path,
     Limit,
@@ -48,6 +50,12 @@ pub enum Field {
     Context,
     Cursor,
     Output,
+}
+
+impl Field {
+    pub fn is_setting(self) -> bool {
+        matches!(self, Self::Extensions | Self::IgnoreDirs | Self::IgnorePatterns)
+    }
 }
 
 pub struct Form {
@@ -194,7 +202,7 @@ impl Probe {
             Field::PerFile => &mut self.form.per_file,
             Field::Context => &mut self.form.context,
             Field::Cursor => &mut self.form.cursor,
-            Field::Output | Field::Extensions => return,
+            Field::Output | Field::Extensions | Field::IgnoreDirs | Field::IgnorePatterns => return,
         };
         *dest = text;
     }

@@ -69,7 +69,7 @@ impl Scene<'_, '_> {
             Field::PerFile => &f.per_file,
             Field::Context => &f.context,
             Field::Cursor => &f.cursor,
-            Field::Output | Field::Extensions => return,
+            Field::Output | Field::Extensions | Field::IgnoreDirs | Field::IgnorePatterns => return,
         };
         let border = if self.v.focus == Some(field) {
             BLUE

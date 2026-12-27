@@ -48,7 +48,7 @@ pub(super) fn create(parent: HWND, id: HMENU, r: RECT, field: Field, text: &str)
     let flags = if field == Field::Output {
         WS_VSCROLL
             | WINDOW_STYLE((ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32)
-    } else if field == Field::Extensions {
+    } else if field.is_setting() {
         WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32)
     } else {
         WINDOW_STYLE(ES_AUTOHSCROLL as u32)
@@ -60,7 +60,9 @@ pub(super) fn create(parent: HWND, id: HMENU, r: RECT, field: Field, text: &str)
         Field::PerFile => w!("自动"),
         Field::Context => w!("0–3"),
         Field::Cursor => w!("留空从头搜索，翻页自动填写"),
-        Field::Output | Field::Extensions => PCWSTR::null(),
+        Field::Output | Field::Extensions | Field::IgnoreDirs | Field::IgnorePatterns => {
+            PCWSTR::null()
+        }
     };
     // SAFETY: the parent owns the HWND and copies the initial UTF-16 text.
     // The cue banners are static strings, and all messages are synchronous.
@@ -114,9 +116,16 @@ pub(super) fn notify(hwnd: HWND, event: u32) {
             return;
         };
         match event {
-            EN_CHANGE if field == Field::Extensions => {
-                app.view.extension_draft = Some(text(hwnd));
-            }
+            EN_CHANGE if field.is_setting() => match (field, app.view.draft.as_mut()) {
+                (Field::Extensions, Some(SettingsDraft::Extensions(value))) => *value = text(hwnd),
+                (Field::IgnoreDirs, Some(SettingsDraft::Ignore { directories, .. })) => {
+                    *directories = text(hwnd)
+                }
+                (Field::IgnorePatterns, Some(SettingsDraft::Ignore { patterns, .. })) => {
+                    *patterns = text(hwnd)
+                }
+                _ => return,
+            },
             EN_CHANGE if field != Field::Output => {
                 app.view.probe.input(field, text(hwnd));
                 app.schedule();

@@ -6,7 +6,7 @@ mod search;
 mod service;
 mod source;
 
-pub use config::{Config, Root};
+pub use config::{Config, IgnoreRules, Root};
 pub use index::{IndexStats, RootStats};
 pub use search::{
     Block, BlockHit, FileHits, Line, Page, ScopeStatus, SearchError, SearchFormat, SearchRequest,

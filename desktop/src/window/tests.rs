@@ -8,12 +8,15 @@ use std::{
 // Drive real child controls in an invisible test window. Never touch the user's
 // single-instance mutex, desktop pipe, tray icon or saved panel configuration.
 #[test]
-fn search_fields_paging_json_and_extension_edits() -> Result<()> {
+fn search_fields_paging_json_and_index_settings() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("Game");
     fs::create_dir(&root)?;
     fs::write(root.join("DefaultEngine.ini"), "EngineMarker")?;
     fs::write(root.join("other.txt"), "CustomMarker")?;
+    fs::create_dir(root.join("ThirdParty"))?;
+    fs::write(root.join("ThirdParty/Library.h"), "VendorMarker")?;
+    fs::write(root.join("Actor.generated.h"), "GeneratedMarker")?;
     fs::write(
         root.join("角色.cpp"),
         "void Tick() {\n    Player.Tick();\n}\n",
@@ -197,14 +200,14 @@ fn search_fields_paging_json_and_extension_edits() -> Result<()> {
         }
     };
     replace(field, "txt");
-    click(control(&targets, Action::CancelExtensions));
+    click(control(&targets, Action::CancelSettings));
     let targets = draw(1575, 1035, 1.5)?;
     click(control(&targets, Action::EditExtensions));
     let targets = draw(1575, 1035, 1.5)?;
     let field = control(&targets, Action::Edit(Field::Extensions));
     assert_eq!(edits::text(field), defaults);
     replace(field, ".TXT，txt");
-    click(control(&targets, Action::SaveExtensions));
+    click(control(&targets, Action::SaveSettings));
     let wait_files = |count| {
         let start = Instant::now();
         loop {
@@ -235,14 +238,56 @@ fn search_fields_paging_json_and_extension_edits() -> Result<()> {
         edits::text(control(&targets, Action::Edit(Field::Extensions))),
         "txt"
     );
-    click(control(&targets, Action::ResetExtensions));
+    click(control(&targets, Action::ResetSettings));
     let targets = draw(760, 540, 1.)?;
     assert_eq!(
         edits::text(control(&targets, Action::Edit(Field::Extensions))),
         defaults
     );
-    click(control(&targets, Action::SaveExtensions));
+    click(control(&targets, Action::SaveSettings));
     wait_files(2);
+
+    let targets = draw(760, 540, 1.)?;
+    click(control(&targets, Action::EditIgnoreRules));
+    let targets = draw(760, 540, 1.)?;
+    let dirs = control(&targets, Action::Edit(Field::IgnoreDirs));
+    let patterns = control(&targets, Action::Edit(Field::IgnorePatterns));
+    assert!(edits::text(dirs).contains("ThirdParty"));
+    assert!(edits::text(patterns).contains("*.generated.h"));
+    replace(dirs, "");
+    replace(patterns, "");
+    click(control(&targets, Action::CancelSettings));
+    let targets = draw(1575, 1035, 1.5)?;
+    click(control(&targets, Action::EditIgnoreRules));
+    let targets = draw(1575, 1035, 1.5)?;
+    let dirs = control(&targets, Action::Edit(Field::IgnoreDirs));
+    let patterns = control(&targets, Action::Edit(Field::IgnorePatterns));
+    assert!(edits::text(dirs).contains("Content"));
+    assert!(edits::text(patterns).contains("*.generated.h"));
+    replace(dirs, "Cache，cache");
+    replace(patterns, "DefaultEngine.ini\r\n**/Unused.cpp");
+    click(control(&targets, Action::SaveSettings));
+    wait_files(3);
+    let settings: serde_json::Value = serde_json::from_slice(&fs::read(root.join("test.json"))?)?;
+    assert_eq!(
+        settings["ignore_rules"],
+        serde_json::json!({
+            "directories":["Cache"], "patterns":["DefaultEngine.ini","**/Unused.cpp"]
+        })
+    );
+    let targets = draw(760, 540, 1.)?;
+    click(control(&targets, Action::EditIgnoreRules));
+    let targets = draw(760, 540, 1.)?;
+    assert_eq!(
+        edits::text(control(&targets, Action::Edit(Field::IgnoreDirs))),
+        "Cache"
+    );
+    click(control(&targets, Action::ResetSettings));
+    let targets = draw(760, 540, 1.)?;
+    assert!(edits::text(control(&targets, Action::Edit(Field::IgnoreDirs))).contains("ThirdParty"));
+    click(control(&targets, Action::SaveSettings));
+    wait_files(2);
+    assert!(!fs::read_to_string(root.join("test.json"))?.contains("ignore_rules"));
     PANEL.with(|cell| cell.take());
     // SAFETY: all child windows belong to this thread and are destroyed with hwnd.
     unsafe {

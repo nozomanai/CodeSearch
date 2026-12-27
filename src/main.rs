@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use codesearch::{Config, SearchFormat, SearchRequest, Service, mcp};
+use codesearch::{Config, IgnoreRules, SearchFormat, SearchRequest, Service, mcp};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Parser)]
@@ -28,6 +28,12 @@ struct Cli {
     /// Exclude a project-relative glob. May be repeated.
     #[arg(long, global = true, value_name = "GLOB")]
     exclude: Vec<String>,
+    /// Skip this directory name at any depth. May be repeated.
+    #[arg(long, global = true, value_name = "NAME")]
+    exclude_dir: Vec<String>,
+    /// Start with empty directory and glob lists before applying exclusions.
+    #[arg(long, global = true)]
+    no_default_excludes: bool,
     /// Skip files larger than this size in MiB.
     #[arg(long, default_value_t = 32, global = true, value_parser = clap::value_parser!(u64).range(1..=1024))]
     max_file_mib: u64,
@@ -131,6 +137,8 @@ fn main() -> Result<()> {
                 && !args.no_watch
                 && args.extensions.is_empty()
                 && args.exclude.is_empty()
+                && args.exclude_dir.is_empty()
+                && !args.no_default_excludes
                 && args.max_file_mib == 32,
             "configure roots and indexing options on the host"
         );
@@ -138,9 +146,18 @@ fn main() -> Result<()> {
     }
     let mut config = Config::new(args.project_root, args.engine_root)?
         .extensions(&args.extensions)?
-        .exclude(&args.exclude)?
         .max_file_bytes(args.max_file_mib << 20)?
         .watch(!matches!(command, Command::Index | Command::Search(_)) && !args.no_watch);
+    if args.no_default_excludes || !args.exclude_dir.is_empty() || !args.exclude.is_empty() {
+        let mut rules = if args.no_default_excludes {
+            IgnoreRules::empty()
+        } else {
+            IgnoreRules::default()
+        };
+        rules.directories.extend(args.exclude_dir);
+        rules.patterns.extend(args.exclude);
+        config = config.ignore_rules(rules)?;
+    }
     if let Some(jobs) = args.jobs {
         config = config.jobs(jobs)?;
     }

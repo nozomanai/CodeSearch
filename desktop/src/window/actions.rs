@@ -14,28 +14,47 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
         Action::ServiceMenu => service_menu(hwnd, anchor)?,
         Action::Stop => submit(Change::Stop)?,
         Action::EditExtensions => edit(|v| {
-            v.extension_draft = Some(v.controller.extensions().join(", "));
-            v.focus = Some(Field::Extensions);
+            v.edit_settings(SettingsDraft::Extensions(v.controller.extensions().join(", ")));
         }),
-        Action::ResetExtensions => edit(|v| {
-            v.extension_draft = Some(codesearch::Config::DEFAULT_EXTENSIONS.join(", "));
-            v.focus = Some(Field::Extensions);
+        Action::EditIgnoreRules => edit(|v| {
+            v.edit_settings(SettingsDraft::ignore(v.controller.ignore_rules()));
         }),
-        Action::CancelExtensions => edit(View::close_extensions),
-        Action::SaveExtensions => {
-            let Some(extensions) = access(|app| {
-                let v = &app.view;
-                if v.controller.busy() { return None; }
-                Some(model::parse_extensions(v.extension_draft.as_deref()?))
-            }).flatten() else { return Ok(()) };
-            let extensions = extensions?;
-            if access(|app| app.view.controller.extensions() == extensions) == Some(true) {
-                edit(|v| {
-                    v.close_extensions();
-                    v.notice("文件后缀未变化");
-                });
-            } else {
-                submit(Change::Extensions(extensions))?;
+        Action::ResetSettings => edit(|v| {
+            let draft = match v.draft {
+                Some(SettingsDraft::Extensions(_)) =>
+                    SettingsDraft::Extensions(codesearch::Config::DEFAULT_EXTENSIONS.join(", ")),
+                Some(SettingsDraft::Ignore { .. }) => SettingsDraft::ignore(&Default::default()),
+                None => return,
+            };
+            v.edit_settings(draft);
+        }),
+        Action::CancelSettings => edit(View::close_settings),
+        Action::SaveSettings => {
+            let change = access(|app| -> Result<Option<Change>> {
+                let v = &mut app.view;
+                if v.controller.busy() { return Ok(None); }
+                let Some(draft) = &v.draft else { return Ok(None) };
+                match draft {
+                    SettingsDraft::Extensions(text) => {
+                        let values = model::parse_extensions(text)?;
+                        if v.controller.extensions() != values {
+                            return Ok(Some(Change::Extensions(values)));
+                        }
+                    }
+                    SettingsDraft::Ignore { directories, patterns } => {
+                        let rules = model::parse_ignore_rules(directories, patterns);
+                        if *v.controller.ignore_rules() != rules {
+                            return Ok(Some(Change::IgnoreRules(rules)));
+                        }
+                    }
+                }
+                v.notice(format!("{}未变化", draft.title()));
+                v.close_settings();
+                app.invalidate();
+                Ok(None)
+            }).transpose()?.flatten();
+            if let Some(change) = change {
+                submit(change)?;
             }
         }
         Action::Rebuild => {
@@ -164,9 +183,9 @@ fn edit(f: impl FnOnce(&mut View)) {
 pub(super) fn submit(change: Change) -> Result<()> {
     access(|app| -> Result<()> {
         let reset = matches!(change, Change::Add(..) | Change::SwitchType(_));
-        let extensions = matches!(change, Change::Extensions(_));
+        let saving = matches!(change, Change::Extensions(_) | Change::IgnoreRules(_));
         app.view.controller.submit(change)?;
-        app.view.saving_extensions = extensions;
+        app.view.saving_settings = saving;
         app.view.probe.changed();
         app.view.probe.form.root = None;
         if reset {

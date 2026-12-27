@@ -9,7 +9,7 @@ use crate::{
     model::Change,
     probe::{Call, Field},
     shell,
-    view::{Action, Page, Target, View},
+    view::{Action, Page, SettingsDraft, Target, View},
 };
 use anyhow::{Result, ensure};
 use buttons::Buttons;
@@ -96,12 +96,12 @@ impl Panel {
 
     fn tick(&mut self) -> Option<anyhow::Error> {
         let result = self.view.controller.refresh();
-        if self.view.saving_extensions && !self.view.controller.busy() {
-            self.view.saving_extensions = false;
-            if result.is_ok() {
-                self.view.close_extensions();
+        if self.view.saving_settings && !self.view.controller.busy() {
+            self.view.saving_settings = false;
+            if result.is_ok() && let Some(title) = self.view.draft.as_ref().map(SettingsDraft::title) {
+                self.view.close_settings();
                 if self.view.controller.problem().is_none() {
-                    self.view.notice("文件后缀已保存");
+                    self.view.notice(format!("{title}已保存"));
                 }
             }
         }

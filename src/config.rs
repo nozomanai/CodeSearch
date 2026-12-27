@@ -6,19 +6,76 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
 
-pub(crate) const SKIP_DIRS: &[&str] = &[
-    "Binaries",
-    "Intermediate",
-    "DerivedDataCache",
-    "Saved",
-    "node_modules",
-    "target",
-    "build",
-    "out",
-    "dist",
-    "__pycache__",
-];
+/// Directory names match at any depth. Globs match paths relative to each root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRules {
+    pub directories: Vec<String>,
+    pub patterns: Vec<String>,
+}
+
+impl Default for IgnoreRules {
+    fn default() -> Self {
+        Self {
+            directories: [
+                "Content",
+                "ThirdParty",
+                "Binaries",
+                "Intermediate",
+                "DerivedDataCache",
+                "Saved",
+                "node_modules",
+                "target",
+                "build",
+                "out",
+                "dist",
+                "__pycache__",
+            ]
+            .map(String::from)
+            .into(),
+            patterns: vec!["*.generated.h".into(), "**/generated.h".into()],
+        }
+    }
+}
+
+impl IgnoreRules {
+    pub fn empty() -> Self {
+        Self {
+            directories: Vec::new(),
+            patterns: Vec::new(),
+        }
+    }
+
+    /// Validate panel input even when indexing is stopped or there are no roots.
+    pub fn validate_relative(&self) -> Result<()> {
+        for pattern in &self.patterns {
+            ensure!(
+                relative_pattern(&pattern.replace('\\', "/")),
+                "expected a root-relative glob, got {pattern:?}"
+            );
+        }
+        self.compile()?;
+        Ok(())
+    }
+
+    fn compile(&self) -> Result<GlobSet> {
+        for name in &self.directories {
+            ensure!(
+                !name.trim().is_empty()
+                    && !matches!(name.as_str(), "." | "..")
+                    && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0']),
+                "expected a directory name, got {name:?}"
+            );
+        }
+        let mut builder = GlobSetBuilder::new();
+        for pattern in &self.patterns {
+            ensure!(!pattern.trim().is_empty(), "empty exclude pattern");
+            builder.add(glob(pattern)?);
+        }
+        Ok(builder.build()?)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Root {
@@ -31,6 +88,7 @@ pub struct Root {
 pub struct Config {
     pub(crate) roots: Vec<Root>,
     pub(crate) extensions: BTreeSet<String>,
+    pub(crate) excluded_dirs: Vec<String>,
     excludes: GlobSet,
     relative_excludes: Vec<String>,
     pub(crate) max_file_bytes: u64,
@@ -76,14 +134,16 @@ impl Config {
             }
             roots.push(Root { name, path, engine });
         }
+        let rules = IgnoreRules::default();
         Ok(Self {
             roots,
             extensions: Self::DEFAULT_EXTENSIONS
                 .iter()
                 .map(|&s| s.to_owned())
                 .collect(),
-            excludes: GlobSet::empty(),
-            relative_excludes: Vec::new(),
+            excludes: rules.compile()?,
+            excluded_dirs: rules.directories,
+            relative_excludes: rules.patterns,
             max_file_bytes: 32 << 20,
             jobs: std::thread::available_parallelism()
                 .map_or(2, usize::from)
@@ -116,18 +176,24 @@ impl Config {
         Ok(self)
     }
 
-    pub fn exclude(mut self, patterns: &[String]) -> Result<Self> {
-        let mut builder = GlobSetBuilder::new();
-        self.relative_excludes.clear();
-        for pattern in patterns {
-            let glob = glob(pattern)?;
-            // GlobSet does not retain the normalized spelling for index_info.
-            if relative_pattern(glob.glob()) {
-                self.relative_excludes.push(glob.glob().to_owned());
-            }
-            builder.add(glob);
-        }
-        self.excludes = builder.build()?;
+    /// Add globs to the default ignore rules.
+    pub fn exclude(self, patterns: &[String]) -> Result<Self> {
+        let mut rules = IgnoreRules::default();
+        rules.patterns.extend_from_slice(patterns);
+        self.ignore_rules(rules)
+    }
+
+    /// Replace both lists, including the defaults. An empty list stays empty.
+    pub fn ignore_rules(mut self, rules: IgnoreRules) -> Result<Self> {
+        self.excludes = rules.compile()?;
+        self.excluded_dirs = rules.directories;
+        // GlobSet does not retain the normalized spelling for index_info.
+        self.relative_excludes = rules
+            .patterns
+            .into_iter()
+            .map(|pattern| pattern.replace('\\', "/"))
+            .filter(|pattern| relative_pattern(pattern))
+            .collect();
         Ok(self)
     }
 
@@ -160,22 +226,23 @@ impl Config {
     }
 
     pub(crate) fn allowed(&self, rel: &Path, is_dir: bool) -> bool {
-        if self.excludes.is_match(rel) {
-            return false;
-        }
         let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
         if name.starts_with('.') {
             return false;
         }
-        if is_dir {
-            !SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s))
+        let eligible = if is_dir {
+            !self
+                .excluded_dirs
+                .iter()
+                .any(|s| name.eq_ignore_ascii_case(s))
         } else {
             rel.extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| self.extensions.contains(&e.to_ascii_lowercase()))
-        }
+        };
+        eligible && !self.excludes.is_match(rel)
     }
 
     /// Incremental events must obey exactly the same pruning rules as a full walk.

@@ -466,11 +466,14 @@ fn list_indexed_files_pages_in_search_order_and_binds_the_request() {
         fs::write(game.join(path), "hit").unwrap();
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
-    cmd.args(["--no-watch", "--project-root"])
+    cmd.args(["--no-watch", "--no-default-excludes", "--project-root"])
         .arg(&game)
         .arg("--project-root")
         .arg(&other);
     let mut client = Client::spawn(cmd, None);
+    let info = content(&client.tool(json!(0), "index_info", json!({"root":"Game"})));
+    assert_eq!(info["excludedDirs"], json!([]));
+    assert_eq!(info["excludePatterns"], json!([]));
     let mut args = json!({"root":"Game","filePattern":"*.cpp","limit":2});
     let first = content(&client.tool(json!(1), "list_indexed_files", args.clone()));
     assert_eq!(first["paths"], json!(["B.cpp", "Z.cpp"]));
@@ -579,6 +582,9 @@ fn index_info_reports_effective_rules_and_global_snapshot_coverage() {
     fs::write(game.join("Game.ini"), "Marker").unwrap();
     fs::write(game.join("Game.cpp"), "Marker").unwrap();
     fs::write(game.join("Private/Secret.ini"), "Marker").unwrap();
+    fs::create_dir_all(game.join("Source/TempCache")).unwrap();
+    fs::write(game.join("Source/TempCache/Skip.h"), "Marker").unwrap();
+    fs::write(game.join("Test.generated.h"), "Marker").unwrap();
     fs::write(engine.join("Binary.h"), b"\0").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
     cmd.args(["--no-watch", "--project-root"])
@@ -590,6 +596,8 @@ fn index_info_reports_effective_rules_and_global_snapshot_coverage() {
             ".INI,h,ini",
             "--max-file-mib",
             "7",
+            "--exclude-dir",
+            "TempCache",
             "--exclude",
             r"Private\**",
             "--exclude",
@@ -610,13 +618,23 @@ fn index_info_reports_effective_rules_and_global_snapshot_coverage() {
     assert_eq!(info["serverVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(info["extensions"], json!(["h", "ini"]));
     assert_eq!(info["maxFileMiB"], 7);
-    assert!(
-        info["excludedDirs"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("Intermediate"))
+    for name in ["Intermediate", "Content", "ThirdParty", "TempCache"] {
+        assert!(
+            info["excludedDirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    assert_eq!(
+        info["excludePatterns"],
+        json!([
+            "*.generated.h",
+            "**/generated.h",
+            "Private/**",
+            "**/Temp/**"
+        ])
     );
-    assert_eq!(info["excludePatterns"], json!(["Private/**", "**/Temp/**"]));
     assert_eq!(info["rulesTruncated"], false);
     assert_eq!(info["coverageScope"], "global");
     assert_eq!(info["coverage"], page["coverage"]);
@@ -661,7 +679,10 @@ fn index_info_rejects_invalid_arguments_and_hides_non_relative_patterns() {
         assert_eq!(content(&reply)["error"], "invalid_arguments");
     }
     let info = content(&client.tool(json!(2), "index_info", json!({"root":root})));
-    assert_eq!(info["excludePatterns"], json!(["Local/**"]));
+    assert_eq!(
+        info["excludePatterns"],
+        json!(["*.generated.h", "**/generated.h", "Local/**"])
+    );
     assert_eq!(info["rulesTruncated"], true);
     assert!(!info.to_string().contains("private"));
     client.close();
@@ -672,7 +693,8 @@ fn index_info_keeps_whole_rules_within_the_modern_frame_budget() {
     let dir = tempdir().unwrap();
     let root = dir.path().file_name().unwrap().to_str().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_codesearch"));
-    cmd.args(["--no-watch", "--project-root"]).arg(dir.path());
+    cmd.args(["--no-watch", "--no-default-excludes", "--project-root"])
+        .arg(dir.path());
     let patterns: Vec<_> = (0..60)
         .map(|i| format!("目录{i}/{}/*", "中文\"\t".repeat(8)))
         .collect();
@@ -887,7 +909,10 @@ fn modern_discovery_and_version_errors() {
         assert!(extensions.contains(&json!(ext)), "{ext}");
     }
     assert_eq!(info["maxFileMiB"], 32);
-    assert_eq!(info["excludePatterns"], json!([]));
+    assert_eq!(
+        info["excludePatterns"],
+        json!(["*.generated.h", "**/generated.h"])
+    );
     assert_eq!(info["rulesTruncated"], false);
     assert_eq!(
         info["coverage"],

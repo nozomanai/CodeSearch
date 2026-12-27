@@ -78,47 +78,71 @@ impl Scene<'_, '_> {
         let top = metrics_y + metrics_h + if short { 15. } else { 22. };
         let area = rect(x, top, width, self.h - top - FOOT - if short { 14. } else { 22. });
         self.card(area);
-        if self.v.extension_draft.is_some() && !self.v.saving_extensions {
-            self.extension_editor(area);
+        if self.v.draft.is_some() && !self.v.saving_settings {
+            self.settings_editor(area);
         } else {
-            let height = if short { 56. } else { 64. };
-            self.extension_summary(rect(x, top, width, height));
+            let height = if short { 60. } else { 68. };
+            let half = width * 0.5;
+            let extensions = self.v.controller.extensions();
+            self.setting_summary(rect(x, top, half, height), Action::EditExtensions,
+                "文件后缀", extensions.len(), extensions.join(", "));
+            let rules = self.v.controller.ignore_rules();
+            let count = rules.directories.len() + rules.patterns.len();
+            let preview = if count == 0 {
+                "未设置目录名或路径规则".to_owned()
+            } else {
+                rules.directories.iter().take(2).chain(&rules.patterns)
+                    .chain(rules.directories.iter().skip(2))
+                    .take(12).map(String::as_str).collect::<Vec<_>>().join(", ")
+            };
+            self.setting_summary(rect(x + half, top, half, height), Action::EditIgnoreRules,
+                "忽略规则", count, preview);
+            self.c.fill(rect(x + half, top + 12., 1., height - 24.), 0., LINE);
+            self.c.fill(rect(x + 20., top + height - 1., width - 40., 1.), 0., LINE);
             self.table(rect(x, top + height, width, area.h - height));
         }
     }
 
-    fn extension_summary(&mut self, area: Rect) {
+    fn setting_summary(&mut self, area: Rect, action: Action, title: &str, count: usize, preview: String) {
         let x = area.x + 20.;
         let right = area.x + area.w - 20.;
         let mid = area.y + area.h * 0.5;
-        let extensions = self.v.controller.extensions();
-        self.c.text(rect(x, area.y, 72., area.h), "文件后缀", Bold(16), INK, Left);
-        let number = grouped(extensions.len());
-        let badge = rect(x + 75., mid - 11., number.len() as f32 * 8. + 15., 22.);
+        self.c.text(rect(x, mid - 23., 72., 24.), title, Bold(15), INK, Left);
+        let number = grouped(count);
+        let badge = rect(x + 70., mid - 21., number.len() as f32 * 8. + 15., 20.);
         self.c.fill(badge, 7., SKY);
         self.c.text(badge, number, Number(13), BLUE, Center);
-        let start = badge.x + badge.w + 16.;
-        self.c.text(rect(start, area.y + 4., right - start - 96., area.h - 8.),
-            extensions.join(", "), Ui(14), TEXT, Wrap);
+        self.c.text(rect(x, mid + 1., right - x - 92., 22.), preview, Ui(13), GRAY, Left);
         if !self.v.controller.busy() {
-            self.button(Action::EditExtensions, rect(right - 80., mid - 16., 80., 32.), Icon::Edit, "编辑", false);
+            self.button(action, rect(right - 80., mid - 16., 80., 32.), Icon::Edit, "编辑", false);
         }
-        self.c.fill(rect(x, area.y + area.h - 1., right - x, 1.), 0., LINE);
     }
 
-    fn extension_editor(&mut self, area: Rect) {
+    fn settings_editor(&mut self, area: Rect) {
         let x = area.x + 20.;
         let w = area.w - 40.;
         let right = x + w;
         let bottom = area.y + area.h;
-        self.c.text(rect(x, area.y, 120., 54.), "编辑文件后缀", Bold(16), INK, Left);
-        self.c.text(rect(x + 120., area.y, w - 120., 54.),
-            "用逗号、空格或换行分隔，可带点号，例如 .cpp, h, ini", Ui(13), GRAY, Right);
-        let input = rect(x, area.y + 54., w, area.h - 152.);
-        let border = if self.v.focus == Some(Field::Extensions) { BLUE } else { BORDER };
-        self.c.border(input, 7., WHITE, border);
-        self.target(Action::Edit(Field::Extensions), input.inset(12., 10.),
-            self.v.extension_draft.clone().unwrap_or_default());
+        let column = (w - 20.) * 0.5;
+        let fields = match &self.v.draft {
+            Some(SettingsDraft::Extensions(text)) => vec![
+                (Field::Extensions, x, w, "编辑文件后缀", "用逗号、空格或换行分隔，可带点号，例如 .cpp, h, ini", text.clone()),
+            ],
+            Some(SettingsDraft::Ignore { directories, patterns }) => vec![
+                (Field::IgnoreDirs, x, column, "忽略目录名", "任意层级，用逗号或换行分隔", directories.clone()),
+                (Field::IgnorePatterns, x + column + 20., column, "忽略路径", "每行一个相对路径或通配符", patterns.clone()),
+            ],
+            None => return,
+        };
+        for (field, left, width, title, hint, text) in fields {
+            self.c.text(rect(left, area.y, 110., 54.), title, Bold(16), INK, Left);
+            self.c.text(rect(left + 110., area.y, width - 110., 54.), hint, Ui(13), GRAY,
+                if width < 360. { Wrap } else { Right });
+            let input = rect(left, area.y + 54., width, area.h - 152.);
+            let border = if self.v.focus == Some(field) { BLUE } else { BORDER };
+            self.c.border(input, 7., WHITE, border);
+            self.target(Action::Edit(field), input.inset(12., 10.), text);
+        }
         let hint = if self.v.controller.running() {
             "适用于全部项目和引擎目录。保存后将自动重建索引。"
         } else {
@@ -126,12 +150,12 @@ impl Scene<'_, '_> {
         };
         self.c.text(rect(x, bottom - 96., w, 36.), hint, Ui(13), GRAY, Left);
         let y = bottom - 54.;
-        self.button(Action::ResetExtensions, rect(x, y, 116., 36.), Icon::Refresh, "恢复默认", false);
-        self.button(Action::CancelExtensions, rect(right - 226., y, 84., 36.), Icon::Left, "取消", false);
+        self.button(Action::ResetSettings, rect(x, y, 116., 36.), Icon::Refresh, "恢复默认", false);
+        self.button(Action::CancelSettings, rect(right - 226., y, 84., 36.), Icon::Left, "取消", false);
         if self.v.controller.busy() {
             self.c.text(rect(right - 130., y, 130., 36.), "请稍候…", Ui(14), BLUE, Center);
         } else {
-            self.button(Action::SaveExtensions, rect(right - 130., y, 130., 36.), Icon::Check, "保存并应用", true);
+            self.button(Action::SaveSettings, rect(right - 130., y, 130., 36.), Icon::Check, "保存并应用", true);
         }
     }
 

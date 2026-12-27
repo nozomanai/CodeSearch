@@ -66,9 +66,10 @@ pub enum Action {
     Stop,
     Rebuild,
     EditExtensions,
-    ResetExtensions,
-    CancelExtensions,
-    SaveExtensions,
+    EditIgnoreRules,
+    ResetSettings,
+    CancelSettings,
+    SaveSettings,
     Row(usize),
     Filter(Filter),
     Previous,
@@ -103,6 +104,34 @@ pub struct Memory {
     pub private: usize,
 }
 
+pub enum SettingsDraft {
+    Extensions(String),
+    Ignore { directories: String, patterns: String },
+}
+
+impl SettingsDraft {
+    pub fn ignore(rules: &codesearch::IgnoreRules) -> Self {
+        Self::Ignore {
+            directories: rules.directories.join(", "),
+            patterns: rules.patterns.join("\r\n"),
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Extensions(_) => "文件后缀",
+            Self::Ignore { .. } => "忽略规则",
+        }
+    }
+
+    pub fn first_field(&self) -> Field {
+        match self {
+            Self::Extensions(_) => Field::Extensions,
+            Self::Ignore { .. } => Field::IgnoreDirs,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub controller: Controller,
@@ -110,8 +139,8 @@ pub struct View {
     pub filter: Filter,
     pub first: usize,
     pub page_size: usize,
-    pub extension_draft: Option<String>,
-    pub saving_extensions: bool,
+    pub draft: Option<SettingsDraft>,
+    pub saving_settings: bool,
     pub toml: bool,
     pub probe: Probe,
     pub focus: Option<Field>,
@@ -141,15 +170,20 @@ impl View {
         self.page = page;
         self.focus = match page {
             Page::Search => Some(Field::Query),
-            Page::Index if self.extension_draft.is_some() => Some(Field::Extensions),
+            Page::Index => self.draft.as_ref().map(SettingsDraft::first_field),
             _ => None,
         };
         self.hover = None;
     }
 
-    pub fn close_extensions(&mut self) {
-        self.extension_draft = None;
-        if self.focus == Some(Field::Extensions) {
+    pub fn edit_settings(&mut self, draft: SettingsDraft) {
+        self.focus = Some(draft.first_field());
+        self.draft = Some(draft);
+    }
+
+    pub fn close_settings(&mut self) {
+        self.draft = None;
+        if self.focus.is_some_and(Field::is_setting) {
             self.focus = None;
         }
     }
@@ -159,7 +193,7 @@ impl View {
     }
 
     pub fn turn_page(&mut self, next: bool) {
-        if self.page == Page::Index && self.extension_draft.is_none() {
+        if self.page == Page::Index && self.draft.is_none() {
             if next {
                 if self.first + self.page_size < self.count() { self.first += self.page_size; }
             } else {
@@ -206,7 +240,13 @@ impl Scene<'_, '_> {
     }
 
     fn button(&mut self, action: Action, area: Rect, icon: Icon, title: &str, primary: bool) {
-        let hover = self.target(action, area, title);
+        // Distinguish the two adjacent edit buttons for screen readers.
+        let label = match action {
+            Action::EditExtensions => "编辑文件后缀",
+            Action::EditIgnoreRules => "编辑忽略规则",
+            _ => title,
+        };
+        let hover = self.target(action, area, label);
         let ink = if primary { WHITE } else if hover { BLUE } else { TEXT };
         if primary {
             self.c.fill(area, 8., if hover { 0x234cd6 } else { BLUE });

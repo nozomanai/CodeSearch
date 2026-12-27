@@ -1,5 +1,5 @@
 //! Exercises the real platform watcher, including save-by-rename.
-use codesearch::{Config, IndexStatus, SearchError, SearchRequest, Service};
+use codesearch::{Config, IgnoreRules, IndexStatus, SearchError, SearchRequest, Service};
 use std::{
     fs, thread,
     time::{Duration, Instant},
@@ -155,6 +155,39 @@ fn case_only_renames_keep_one_current_spelling() {
     fs::rename(after.join("File.cpp"), after.join("file.cpp")).unwrap();
     until(|| paths().iter().any(|p| p == "module/file.cpp"));
     assert_eq!(paths(), ["module/file.cpp"]);
+}
+
+#[test]
+fn watcher_tracks_moves_across_default_and_custom_ignore_rules() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("Source");
+    fs::create_dir(&source).unwrap();
+    let header = source.join("Actor.h");
+    fs::write(&header, "TrackedHeader").unwrap();
+    let mut rules = IgnoreRules::default();
+    rules.directories.push("Local Cache".into());
+    rules.patterns.push("Source/Private".into());
+    let config = Config::new(vec![root.into()], vec![]).unwrap().ignore_rules(rules).unwrap();
+    let svc = Service::start(config).unwrap();
+    assert_eq!(svc.wait_ready(Duration::from_secs(5)).unwrap().files, 1);
+
+    for name in ["Content", "thirdparty", "Local Cache", "Private"] {
+        let dir = source.join(name);
+        fs::create_dir(&dir).unwrap();
+        let hidden = dir.join("Actor.h");
+        fs::rename(&header, &hidden).unwrap();
+        until(|| hits(&svc, "TrackedHeader") == 0);
+        fs::write(dir.join("Later.cpp"), "NotIndexed").unwrap();
+        fs::rename(&hidden, &header).unwrap();
+        until(|| hits(&svc, "TrackedHeader") == 1);
+        assert_eq!(hits(&svc, "NotIndexed"), 0);
+    }
+    let generated = source.join("Actor.generated.h");
+    fs::rename(&header, &generated).unwrap();
+    until(|| hits(&svc, "TrackedHeader") == 0);
+    fs::rename(&generated, &header).unwrap();
+    until(|| hits(&svc, "TrackedHeader") == 1);
 }
 
 #[test]

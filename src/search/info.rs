@@ -1,6 +1,6 @@
 //! Describe the active configuration even before the first snapshot is ready.
 use super::{ResponseBudget, SearchError, page::wire_bytes, root_id, validate_path};
-use crate::{Config, Coverage, IndexStatus, config::SKIP_DIRS};
+use crate::{Config, Coverage, IndexStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -19,7 +19,7 @@ pub(crate) struct IndexInfo<'a> {
     server_version: &'static str,
     build_commit: Option<&'static str>,
     extensions: Vec<&'a str>,
-    excluded_dirs: &'static [&'static str],
+    excluded_dirs: Vec<&'a str>,
     exclude_patterns: Vec<&'a str>,
     rules_truncated: bool,
     #[serde(rename = "maxFileMiB")]
@@ -58,7 +58,7 @@ pub(crate) fn run(
         build_commit: option_env!("CODESEARCH_BUILD_COMMIT")
             .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())),
         extensions: Vec::new(),
-        excluded_dirs: SKIP_DIRS,
+        excluded_dirs: Vec::new(),
         exclude_patterns: Vec::new(),
         rules_truncated: false,
         max_file_mib: if bytes.is_multiple_of(MIB) {
@@ -76,9 +76,11 @@ pub(crate) fn run(
         .ok_or(SearchError::TooLarge)?;
     let (patterns, withheld) = config.exclude_patterns();
     info.extensions = fitting_rules(config.extensions.iter(), &mut left);
+    info.excluded_dirs = fitting_rules(config.excluded_dirs.iter(), &mut left);
     info.exclude_patterns = fitting_rules(patterns.iter(), &mut left);
     info.rules_truncated = withheld
         || info.extensions.len() < config.extensions.len()
+        || info.excluded_dirs.len() < config.excluded_dirs.len()
         || info.exclude_patterns.len() < patterns.len();
     debug_assert!(wire_bytes(&info) <= limit);
     Ok(info)
@@ -104,6 +106,28 @@ fn fitting_rules<'a>(rules: impl Iterator<Item = &'a String>, left: &mut usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_directory_lists_fit_the_response_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = crate::IgnoreRules::empty();
+        rules.directories = (0..100)
+            .map(|n| format!("{n}-{}", "目录".repeat(16)))
+            .collect();
+        let config = Config::new(vec![dir.path().into()], vec![])
+            .unwrap()
+            .ignore_rules(rules)
+            .unwrap();
+        let request = InfoRequest {
+            root: config.roots[0].name.clone(),
+        };
+        let info = run(&config, request, IndexStatus::Scanning { found: 0 }).unwrap();
+        assert!(info.rules_truncated);
+        let count = info.excluded_dirs.len();
+        assert!((1..100).contains(&count));
+        assert_eq!(info.excluded_dirs, config.excluded_dirs[..count]);
+        assert!(wire_bytes(&info) <= ResponseBudget::DEFAULT.text_bytes());
+    }
 
     #[test]
     fn unpublished_states_have_rules_but_no_snapshot_statistics() {

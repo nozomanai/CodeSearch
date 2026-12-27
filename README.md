@@ -27,6 +27,19 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 自定义列表随目录配置保存在 `%LOCALAPPDATA%\CodeSearch\panel.json`。未自定义的面板（包括旧版配置）自动采用新版默认值。单独启动的命令行服务通过 `--extensions` 设置自己的收录范围。
 
+### 在面板中编辑忽略规则
+
+打开「索引管理」，点击「忽略规则」旁的「编辑」。两栏显示正在使用的完整列表，可以直接删除默认项。例如要搜索第三方源码，只需在「忽略目录名」中删除 `ThirdParty`，保留其他规则。
+
+| 输入栏 | 填写方式 | 示例 |
+| --- | --- | --- |
+| 忽略目录名 | 用逗号或换行分隔。按完整目录名匹配根目录下的任意层级，匹配后跳过整棵子目录 | `Content, ThirdParty, Local Cache` |
+| 忽略路径 | 每行一条相对路径或 glob。以每个项目或引擎根目录为起点，两种斜杠均可，`*` 可跨目录 | `Source/Legacy` 跳过指定目录，`**/Tests` 跳过任意层级的 Tests 目录，`*.generated.h` 跳过生成的头文件 |
+
+点击「保存并应用」（`Ctrl+Enter`）后，所有项目和引擎共用这些规则。运行中的索引会自动重建，已停止的索引保持停止。首次遍历、定期核对和文件监听使用同一套过滤规则。点击「取消」或按 Esc 放弃修改。
+
+自定义规则保存在 `%LOCALAPPDATA%\CodeSearch\panel.json` 的 `ignore_rules` 中。清空两栏并保存会保留空列表。旧配置和点击「恢复默认」后保存的配置会跟随[默认规则](#收录范围)更新。单独启动的命令行服务使用自己的参数。
+
 ### 桌面面板手动测试 MCP
 
 打开 `bin\CodeSearchPanel.exe`，在「索引管理」中添加或拖入源码目录。进入「搜索测试」（`Ctrl+4`），输入关键词后按 Enter。测试通过面板的本机 MCP 管道发起，复用当前索引，每次调用临时占用一个连接。无需另起服务或配置 AI 客户端。
@@ -300,7 +313,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 | `root`、`status` | 返回配置中的根别名。初次建库依次为 `scanning`、`reading`、`building`，发布快照后为 `ready`，索引服务失败时为 `failed` |
 | `generation`、`updating` | 代次与同一快照的搜索结果一致。`updating: true` 表示仍有变更待处理，可继续查询已发布的快照 |
 | `serverVersion`、`buildCommit` | CodeSearch 程序版本和构建提交号。编译时可用环境变量 `CODESEARCH_BUILD_COMMIT` 注入 7–64 位十六进制提交号。未设置或格式无效时返回 `null` |
-| `extensions`、`excludedDirs`、`excludePatterns`、`maxFileMiB` | 实际生效的扩展名（去点、去重、按字典序排列）、内置跳过目录、以 `/` 分隔的相对排除规则和单文件大小上限 |
+| `extensions`、`excludedDirs`、`excludePatterns`、`maxFileMiB` | 实际生效的扩展名（去点、去重、按字典序排列）、忽略目录名、以 `/` 分隔的相对排除规则和单文件大小上限 |
 | `rulesTruncated` | 响应限制为 4 KiB。超出预算或含绝对路径等无法公开的规则时，只返回可展示的完整条目并标记 `true`。此时不能据列表缺项判断收录范围 |
 | `coverage`、`coverageScope` | `global` 表示所有根合计的 `unreadable`、`tooLarge`、`binary` 和 `lossy`，包括零值。没有可读快照时，`generation` 和 `coverage` 均为 `null` |
 
@@ -314,7 +327,9 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 as c cc cpp cppm cs cxx glsl h hh hlsl hlsli hpp hxx inc ini inl ipp ixx m mm rs tpp uplugin uproject usf ush
 ~~~
 
-- `--extensions cpp,h,inl,ini` **替换**默认列表。`--exclude "**/ThirdParty/**"` 增加排除规则，可重复。`--max-file-mib` 默认 32，接受 1–1024。
-- 跳过点号开头的文件和目录、树内符号链接、Windows 重解析点，以及 `Binaries`、`Intermediate`、`DerivedDataCache`、`Saved`、`node_modules`、`target`、`build`、`out`、`dist`、`__pycache__` 目录。目录名忽略 ASCII 大小写。没有额外应用 `.gitignore`。`ThirdParty` 默认收录，结果靠后。
+- `--extensions cpp,h,inl,ini` **替换**默认后缀列表。`--max-file-mib` 默认 32，接受 1–1024。
+- 默认忽略 `Content`、`ThirdParty`、`Binaries`、`Intermediate`、`DerivedDataCache`、`Saved`、`node_modules`、`target`、`build`、`out`、`dist`、`__pycache__` 目录，以及匹配 `*.generated.h` 或 `**/generated.h` 的路径。后两条分别覆盖 `Actor.generated.h` 和单独名为 `generated.h` 的文件。忽略规则不区分 ASCII 大小写。
+- 命令行使用 `--exclude-dir Cache` 追加目录名，使用 `--exclude "Source/Legacy"` 或 `--exclude "**/Tests"` 追加路径规则，两种参数均可重复。`--no-default-excludes` 清空默认的目录名和路径规则，再应用本次提供的参数。使用 `connect` 时在面板或 `host` 上设置规则。
+- 始终跳过点号开头的文件和目录、树内符号链接、Windows 重解析点。没有额外应用 `.gitignore`。
 - 优先读取 UTF-8，带 BOM 时按标记读取 UTF-8 或 UTF-16 LE/BE。无 BOM 且 UTF-8 校验失败时，索引器根据孤立的西文字符或连续汉字尝试 Windows-1252 或 GBK。自动识别有局限，无法判定时仍按 UTF-8 读入，用替换字符标记无效字节并计入 `lossy`。含 NUL 的内容作为二进制跳过。解码只影响内存索引，不改写源文件。
 - `--jobs 4` 可调整建库线程数，默认最多 8。`--no-watch` 关闭监听，适合只读快照。服务日志只写 stderr，stdout 留给 MCP。

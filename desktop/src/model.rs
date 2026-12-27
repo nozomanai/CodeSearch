@@ -1,7 +1,7 @@
 //! Persistent index settings and the single, in-process index owner.
 //! No filesystem operations or potentially long teardown on the window thread.
 use anyhow::{Context, Result, bail, ensure};
-use codesearch::{Config, IndexReport, IndexStatus, Service, mcp::shared::LocalHost};
+use codesearch::{Config, IgnoreRules, IndexReport, IndexStatus, Service, mcp::shared::LocalHost};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -31,8 +31,30 @@ struct Settings {
     // Omit overrides that match the defaults so upgrades can add new types.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extensions: Vec<String>,
+    // An explicitly empty list is different from following the defaults.
+    #[serde(default, skip_serializing_if = "default_ignore_rules")]
+    ignore_rules: IgnoreRules,
     #[serde(default)]
     stopped: bool,
+}
+
+fn default_ignore_rules(rules: &IgnoreRules) -> bool {
+    *rules == IgnoreRules::default()
+}
+
+pub fn parse_ignore_rules(directories: &str, patterns: &str) -> IgnoreRules {
+    fn unique<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        entries.map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| s.replace('\\', "/"))
+            .filter(|s| seen.insert(s.to_ascii_lowercase()))
+            .collect()
+    }
+    IgnoreRules {
+        directories: unique(directories.split(['\n', '\r', ',', '，', ';', '；', '、'])),
+        // Commas and spaces can be part of a glob, e.g. Source/{A,B}/My File.h.
+        patterns: unique(patterns.lines()),
+    }
 }
 
 pub fn parse_extensions(text: &str) -> Result<Vec<String>> {
@@ -54,6 +76,7 @@ pub enum Change {
     Remove(usize),
     SwitchType(usize),
     Extensions(Vec<String>),
+    IgnoreRules(IgnoreRules),
     Stop,
     Rebuild,
 }
@@ -68,6 +91,8 @@ impl Settings {
                     settings.extensions = parse_extensions(&settings.extensions.join(" "))
                         .with_context(|| format!("请检查 {} 中的文件后缀。", path.display()))?;
                 }
+                settings.ignore_rules.validate_relative()
+                    .with_context(|| format!("请检查 {} 中的忽略规则。", path.display()))?;
                 Ok(settings)
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
@@ -111,6 +136,11 @@ impl Settings {
             Change::Extensions(extensions) => {
                 self.extensions = if extensions == Config::DEFAULT_EXTENSIONS { Vec::new() } else { extensions };
             }
+            Change::IgnoreRules(rules) => {
+                // Compile user globs on the controller thread before saving, even if stopped.
+                rules.validate_relative().context("忽略规则无效。目录栏仅填目录名，路径栏请填写相对路径或通配符。")?;
+                self.ignore_rules = rules;
+            }
             Change::Stop => self.stopped = true,
             Change::Rebuild => self.stopped = false,
         }
@@ -144,7 +174,11 @@ impl Settings {
             return Ok(None);
         }
         let config = Config::new(projects, engines).context("无法载入目录，请检查路径和访问权限。")?;
-        Ok(Some(config.extensions(&self.extensions)?))
+        let mut config = config.extensions(&self.extensions)?;
+        if !default_ignore_rules(&self.ignore_rules) {
+            config = config.ignore_rules(self.ignore_rules.clone())?;
+        }
+        Ok(Some(config))
     }
 }
 
@@ -241,6 +275,10 @@ impl Controller {
         } else {
             extensions.iter().map(String::as_str).collect()
         }
+    }
+
+    pub fn ignore_rules(&self) -> &IgnoreRules {
+        &self.session.settings.ignore_rules
     }
 
     pub fn stopped(&self) -> bool {
@@ -347,6 +385,61 @@ mod tests {
             assert!(parse_extensions(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_extensions(&Config::DEFAULT_EXTENSIONS.join(", ")).unwrap(), Config::DEFAULT_EXTENSIONS);
+    }
+
+    #[test]
+    fn ignore_input_preserves_spaces_and_glob_alternatives() {
+        let rules = parse_ignore_rules(
+            "Content，ThirdParty, Local Cache\ncontent；日志",
+            "  Source\\{A,B}\\My File.cpp\r\n\nsource/{a,b}/my file.cpp\n*.generated.h",
+        );
+        assert_eq!(rules.directories, ["Content", "ThirdParty", "Local Cache", "日志"]);
+        assert_eq!(rules.patterns, ["Source/{A,B}/My File.cpp", "*.generated.h"]);
+        assert_eq!(parse_ignore_rules("", "\r\n"), IgnoreRules::empty());
+        let mut settings = Settings::default();
+        settings.change(Change::IgnoreRules(rules.clone())).unwrap();
+        for bad in ["../Secret", r"C:\private", "/root", "[", "{ok,../secret}"] {
+            assert!(settings.change(Change::IgnoreRules(parse_ignore_rules("", bad))).is_err(), "{bad}");
+        }
+        for bad in ["Source/Cache", r"Source\Tmp", "..", "*.cpp"] {
+            assert!(settings.change(Change::IgnoreRules(parse_ignore_rules(bad, ""))).is_err(), "{bad}");
+        }
+        assert_eq!(settings.ignore_rules, rules);
+    }
+
+    #[test]
+    fn empty_ignore_lists_survive_stop_restore_and_reset_with_legacy_settings() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("panel.json");
+        let game = tmp.path().join("Game");
+        fs::create_dir_all(game.join("Content")).unwrap();
+        for name in ["Content/Keep.h", "Actor.generated.h", "Keep.h", "Other.cpp"] {
+            fs::write(game.join(name), "Marker").unwrap();
+        }
+        fs::write(&file, r#"{"directories":[],"extensions":["h"]}"#).unwrap();
+        let pipe = format!("ignore-test-{}", std::process::id());
+        let apply = |s: Session, change| s.apply(&file, &pipe, change).unwrap();
+        let count = |s: &Session| s.service.as_ref().unwrap().wait_ready(Duration::from_secs(5)).unwrap().files;
+        let old = apply(Session::default(), Change::Restore);
+        let active = apply(old, Change::Add(vec![game], false));
+        assert_eq!(count(&active), 1);
+        let before = fs::read(&file).unwrap();
+        let invalid = Change::IgnoreRules(parse_ignore_rules("", "Source/["));
+        assert!(active.clone().apply(&file, &pipe, invalid).is_err());
+        assert_eq!(before, fs::read(&file).unwrap());
+        assert_eq!(count(&active), 1);
+        let stopped = apply(active, Change::Stop);
+        let edited = apply(stopped, Change::IgnoreRules(IgnoreRules::empty()));
+        let restored = apply(edited, Change::Restore);
+        assert!(restored.service.is_none());
+        assert_eq!(restored.settings.ignore_rules, IgnoreRules::empty());
+        let resumed = apply(restored, Change::Rebuild);
+        assert_eq!(count(&resumed), 3);
+        let reset = apply(resumed, Change::IgnoreRules(IgnoreRules::default()));
+        assert_eq!(count(&reset), 1);
+        let saved = fs::read_to_string(file).unwrap();
+        assert!(!saved.contains("ignore_rules"));
+        assert!(saved.contains("extensions"));
     }
 
     #[test]
