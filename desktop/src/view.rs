@@ -72,6 +72,7 @@ pub enum Action {
     Format(bool),
     CopyConfig,
     Edit(Field),
+    MultiQuery,
     CaseSensitive,
     WholeWord,
     MergeContext,

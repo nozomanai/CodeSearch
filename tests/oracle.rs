@@ -4,7 +4,7 @@ use codesearch::{Config, SearchFormat, SearchRequest, Service};
 use std::{collections::BTreeMap, fs, time::Duration};
 use tempfile::tempdir;
 
-type Matches = BTreeMap<(String, usize), (usize, String)>;
+type Matches = BTreeMap<(String, usize), (usize, String, Vec<usize>)>;
 
 #[test]
 fn pages_preserve_the_round_robin_sequence_in_both_formats() {
@@ -79,23 +79,41 @@ fn reference(files: &[(String, String)], q: &SearchRequest) -> Matches {
         b.is_ascii_alphanumeric() || *b == b'_'
     }
     let mut expected = Matches::new();
-    let term = q.query.as_bytes();
+    let terms = if q.queries.is_empty() {
+        std::slice::from_ref(&q.query)
+    } else {
+        &q.queries
+    };
     for (name, text) in files {
         for (number, line) in text.lines().enumerate() {
             let data = line.as_bytes();
-            let at = data.windows(term.len()).enumerate().find(|(i, bytes)| {
-                let equal = if q.case_sensitive {
-                    *bytes == term
-                } else {
-                    bytes.eq_ignore_ascii_case(term)
-                };
-                equal
-                    && (!q.whole_word
-                        || (!data.get(i.wrapping_sub(1)).is_some_and(ident)
-                            && !data.get(i + term.len()).is_some_and(ident)))
-            });
-            if let Some((column, _)) = at {
-                expected.insert((name.clone(), number + 1), (column + 1, line.to_owned()));
+            let mut first = None;
+            let mut ids = Vec::new();
+            for (id, term) in terms.iter().enumerate() {
+                let term = term.as_bytes();
+                let at = data.windows(term.len()).enumerate().find(|(i, bytes)| {
+                    let equal = if q.case_sensitive {
+                        *bytes == term
+                    } else {
+                        bytes.eq_ignore_ascii_case(term)
+                    };
+                    equal
+                        && (!q.whole_word
+                            || (!data.get(i.wrapping_sub(1)).is_some_and(ident)
+                                && !data.get(i + term.len()).is_some_and(ident)))
+                });
+                if let Some((column, _)) = at {
+                    first = Some(column.min(first.unwrap_or(column)));
+                    if !q.queries.is_empty() {
+                        ids.push(id + 1);
+                    }
+                }
+            }
+            if let Some(column) = first {
+                expected.insert(
+                    (name.clone(), number + 1),
+                    (column + 1, line.to_owned(), ids),
+                );
             }
         }
     }
@@ -135,7 +153,7 @@ fn all_pages_agree_with_linear_scan() {
         .unwrap();
     let service = Service::start(config).unwrap();
     service.wait_ready(Duration::from_secs(10)).unwrap();
-    for term in [
+    let singles = [
         "a",
         "x",
         "AB",
@@ -152,9 +170,17 @@ fn all_pages_agree_with_linear_scan() {
         " . ",
         "abc bcd",
         "not_present",
-    ] {
+    ]
+    .map(SearchRequest::new);
+    let batches = [
+        SearchRequest::any(["not_present", "abcd", "abc", "a", "AB", "猫", "🙂", "A"]),
+        SearchRequest::any(["a.a.a", "a.a", "a.a", " . ", "::", "->"]),
+        SearchRequest::any(["É", "é", "bcd", "abc bcd"]),
+        SearchRequest::any(["abcd"]),
+    ];
+    for request in singles.into_iter().chain(batches) {
         for options in 0..4 {
-            let mut q = SearchRequest::new(term);
+            let mut q = request.clone();
             q.whole_word = options & 1 == 1;
             q.case_sensitive = options & 2 == 2;
             q.per_file = Some(1 + next() % 5);
@@ -168,7 +194,11 @@ fn all_pages_agree_with_linear_scan() {
                 for file in page.files {
                     for line in file.matches {
                         let key = (file.path.clone(), line.line);
-                        assert_eq!(got.insert(key, (line.column, line.text)), None, "{q:?}");
+                        assert_eq!(
+                            got.insert(key, (line.column, line.text, line.query_ids)),
+                            None,
+                            "{q:?}"
+                        );
                     }
                 }
                 let Some(cursor) = page.next_cursor else {

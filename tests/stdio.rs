@@ -232,6 +232,18 @@ fn one_shot_commands_emit_only_json_and_leave_source_tree_untouched() {
         merged["files"][0]["blocks"][0]["text"],
         "Tick()\nTickComponent()\ntICK()"
     );
+    let multi = run(&[
+        "search",
+        "TickComponent",
+        "--or",
+        "Tick",
+        "--or",
+        "missing",
+        "-w",
+    ]);
+    assert_eq!(multi["returnedMatches"], 2);
+    assert_eq!(multi["files"][0]["matches"][0]["queryIds"], json!([2]));
+    assert_eq!(multi["files"][0]["matches"][1]["queryIds"], json!([1]));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
@@ -251,10 +263,29 @@ fn handshake_list_query_paginate_and_close() {
     assert!(tools["result"].get("cacheScope").is_none());
     let listed = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(listed.len(), 2);
-    let format = &listed
+    let search = listed
         .iter()
         .find(|t| t["name"] == "search_source")
-        .unwrap()["inputSchema"]["properties"]["format"];
+        .unwrap();
+    let description = search["description"].as_str().unwrap();
+    for hint in [
+        "ClassName::FunctionName",
+        "next line",
+        "_Implementation",
+        "_Validate",
+    ] {
+        assert!(description.contains(hint));
+    }
+    let schema = &search["inputSchema"];
+    assert_eq!(
+        schema["oneOf"],
+        json!([{"required":["query"]},{"required":["queries"]}])
+    );
+    let queries = &schema["properties"]["queries"];
+    assert_eq!(queries["minItems"], 1);
+    assert_eq!(queries["maxItems"], 8);
+    assert_eq!(queries["items"]["maxLength"], 256);
+    let format = &schema["properties"]["format"];
     assert_eq!(format["enum"], json!(["matches", "blocks"]));
     assert_eq!(format["default"], "matches");
     for name in ["search_source", "read_source"] {
@@ -265,6 +296,7 @@ fn handshake_list_query_paginate_and_close() {
     let mut args = json!({"query":"Tick","wholeWord":true,"limit":2});
     let first = content(&client.call(json!("first"), args.clone()));
     assert_eq!(first["files"][0]["matches"][0]["line"], 2);
+    assert!(first["files"][0]["matches"][0].get("queryIds").is_none());
     assert_eq!(first["returnedMatches"], 2);
     assert_eq!(first["hasMore"], true);
     args["cursor"] = first["nextCursor"].clone();
@@ -280,6 +312,45 @@ fn handshake_list_query_paginate_and_close() {
     let empty = client.call(json!(4), json!({"query":"no_such_needle"}));
     assert_eq!(empty["result"]["isError"], false);
     assert_eq!(content(&empty)["returnedMatches"], 0);
+    client.close();
+}
+
+#[test]
+fn batch_or_reports_all_ids_once_and_keeps_literal_line_semantics() {
+    let mut client = Client::new();
+    let mut args = json!({"queries":["Component","Tick","one","Tick"],"file":"test.cpp","limit":3});
+    let first = content(&client.call(json!(1), args.clone()));
+    assert_eq!(first["returnedMatches"], 3);
+    let hits = &first["files"][0]["matches"];
+    assert_eq!(hits[0]["queryIds"], json!([3]));
+    assert_eq!(hits[1]["queryIds"], json!([2, 4]));
+    // "one" also occurs in "Component".
+    assert_eq!(hits[2]["queryIds"], json!([1, 2, 3, 4]));
+    assert_eq!(hits[2]["column"], 1);
+    args["cursor"] = first["nextCursor"].clone();
+    let last = content(&client.call(json!(2), args));
+    assert_eq!(last["returnedMatches"], 2);
+    assert_eq!(last["hasMore"], false);
+    let block = content(&client.call(json!(3), json!({
+        "queries":["Tick","TickComponent"], "wholeWord":true, "format":"blocks", "contextLines":1
+    })));
+    assert_eq!(block["returnedMatches"], 4);
+    let hits = &block["files"][0]["blocks"][0]["hits"];
+    assert_eq!(hits[0]["queryIds"], json!([1]));
+    assert_eq!(hits[1]["queryIds"], json!([2]));
+    let empty = content(&client.call(json!(4), json!({"queries":["oneTick","Tick()Tick"]})));
+    assert_eq!(empty["returnedMatches"], 0);
+    let long = content(&client.call(
+        json!(5),
+        json!({
+            "queries":["absent","Quoted","字","uot","字字","Qu","\"","ed"],
+            "file":"角色.h", "limit":50, "format":"blocks"
+        }),
+    ));
+    assert_eq!(long["hasMore"], true);
+    let hit = &long["files"][0]["blocks"][0]["hits"][0];
+    assert_eq!(hit["column"], 1);
+    assert_eq!(hit["queryIds"], json!([2, 3, 4, 5, 6, 7, 8]));
     client.close();
 }
 
@@ -431,6 +502,18 @@ fn errors_and_oversized_frames_do_not_break_next_call() {
     client.write(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"unknown"}}));
     assert_eq!(client.read()["error"]["code"], -32602);
     for args in [
+        json!({}),
+        json!({"query":"a","queries":["b"]}),
+        json!({"query":"","queries":["b"]}),
+        json!({"query":"a","queries":[]}),
+        json!({"queries":[]}),
+        json!({"queries":["x","y","z","q","w","e","t","r","u"]}),
+        json!({"queries":["a", "   "]}),
+        json!({"queries":["a", "b\nc"]}),
+        json!({"queries":["a", "\0"]}),
+        json!({"queries":["a", "猫".repeat(86)]}),
+        json!({"queries":["a", 1]}),
+        json!({"queries":"a"}),
         json!({"query":""}),
         json!({"query":"a","useRegex":true}),
         json!({"query":"a","limit":-1}),

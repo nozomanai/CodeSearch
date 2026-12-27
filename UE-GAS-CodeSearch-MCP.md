@@ -9,7 +9,8 @@
 | P0 | 在同一索引快照上增加 `read_source`，支持行区间和长行续读 | 第 160 行的网络条件和头文件第 68 行的末尾默认值都容易漏掉 | 已知区间时一页读全样例 65 行，长行能无损拼回 |
 | P1 | 在一次响应内填充多轮命中，增加可选的合并上下文 | 同一组 12 个 RPC 命中用了 4 页，调大 `perFile` 后一页装下。另一组上下文 30 行中只有 15 行不同 | 保持现有命中顺序、无漏行，RPC 样例压到一页，重叠上下文只发一次 |
 | P1 | 区分“路径未收录”和“文件中没有该词” | 正确文件搜空、拼错路径和插件描述文件搜空，返回结构相同 | 精确路径有独立状态，未收录时不猜测磁盘文件是否存在 |
-| P2 | 提供可选的多词检索、UE RPC 和跨行签名提示 | 整词检索漏掉 `_Implementation`，限定名末尾多一个括号也能从 1 条变成 0 条 | 默认字面量语义不变，提示可解释，候选可逐条回到源码 |
+| P2 | 支持多关键词 OR 检索 | 追踪一个 RPC 要分别查原名、实现名和校验名 | 一组 `queries` 覆盖各词的命中并集，同一行只计一次并标明命中了哪些词 |
+| P3 | 在 MCP 工具说明中提示 UE RPC 和跨行函数签名的查法 | 整词检索漏掉 `_Implementation`，限定名末尾多一个括号也能从 1 条变成 0 条 | 在 `tools/list` 中说明后缀和括号的影响，保留原有字面量和整词语义 |
 
 ## 1. 实验范围和计数
 
@@ -137,10 +138,24 @@ const bytes = new TextEncoder().encode(JSON.stringify(reply) + "\n").length
 2. **上下文分块。** 保留默认返回格式，另提供 `format="blocks"`。同页同文件的相邻或重叠行区间只存一份文本，另列 `hits[{line,column,…}]` 和命中顺序。`returnedMatches` 仍计匹配行。跨页允许重复边缘上下文，不能重复或遗漏匹配行。`DenyClientActivation` 应得到 2 块、15 行、6 条可定位命中。
 3. **精确路径先确定范围。** [src/search/mod.rs](src/search/mod.rs) 当前先筛字面量候选再调用 `includes_path`。不能仅靠候选判断文件存在。复用 P0 的路径查找，在精确文件请求上返回 `scopeStatus=indexed | not_in_index | ambiguous`，必要时报告已知的规则排除原因。通配符查询保持惰性，避免只为诊断零命中遍历全部文件。
 
-### P2　降低跨文件追踪时的猜词成本
+### P2　一次提交多个关键词，查找任意一项
 
-- 先支持小批量 `queries` 的并集，给每个词一个编号和独立命中标记，单次共享快照、字节和时间预算。可用 `ServerTryActivateAbility`、`ServerTryActivateAbility_Implementation`、`ServerTryActivateAbility_Validate` 验证。每个词独立的候选集做并集，直接把各词的三元组求交会漏掉分散在不同文件的声明和实现。
-- 可选提示模式识别末尾括号、RPC 后缀、委托绑定和 `ReplicatedUsing`。每条候选附提示依据，不声称已经解析 C++ 调用关系。`wholeWord` 和默认字面量匹配保持原义。先用 `MoveAutonomous` 跨行、`PlayMontage` 日志和 `ServerTryActivateAbility` 实现三例评估，再决定是否需要更重的解析器。
+**2026-12-27 实现与复测**　在 2.2 的请求中，将 `query` 替换成下列数组，保留原来的 glob、`wholeWord=true` 和 `limit=50`。完整请求见 [README](README.md#多词搜索和-ue-源码定位)。
+
+~~~json
+{"queries":["ServerTryActivateAbility","ServerTryActivateAbility_Implementation","ServerTryActivateAbility_Validate"]}
+~~~
+
+各词先独立筛选候选文件，再取并集，声明和实现可以分散在不同文件。每行只计一次，`queryIds` 记录所有命中词的编号，从 1 开始。各词共享同一次请求的快照、字节和时间预算。
+
+用本地 Release 版通过 MCP stdio 复测同一 UE 提交。三个词分别命中 12、2、1 行。批量查询的 `matches` 和 `blocks` 均用 2 页返回 15 行，路径、行号、首列和编号与独立查询的并集一致。其中 `AbilitySystemComponent_Abilities.cpp` 第 2017、4199 行的编号为 `[2]`，第 2022 行为 `[3]`。一次提交多个关键词后仍要检查 `hasMore`。
+
+### P3　在工具说明中告诉 AI 怎样避免漏搜
+
+`tools/list` 中的 `search_source` 说明给出两条建议。服务仍按传入的字面量检索，不自动改写查询或推断 C++ 调用关系。
+
+- 搜 C++ 定义时先用 `类名::函数名`，配合邻行或 `read_source` 确认签名。复测 `UCharacterMovementComponent::MoveAutonomous(` 得到 0 条，去掉末尾括号后命中第 10684 行，左括号在下一行。
+- 查 UE RPC 时，整词匹配会把下划线视为标识符的一部分。用 P2 的数组同时查原名和 `_Implementation`，声明带 `WithValidation` 时加上 `_Validate`。
 
 ## 4. 这次任务还原出的 UE 架构
 

@@ -1,6 +1,6 @@
 //! Presentation and size accounting. The stdio tool returns this JSON as MCP
 //! text, so every quote and backslash is escaped twice.
-use super::{SearchError, SearchFormat, SearchRequest, lines::Hit};
+use super::{MAX_QUERIES, SearchError, SearchFormat, SearchRequest, lines::Hit};
 use crate::{index::IndexStats, source::Coverage};
 use serde::{Deserialize, Serialize};
 
@@ -56,17 +56,24 @@ pub struct Block {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlockHit {
     pub line: usize,
     pub column: usize,
     /// One-based position before grouping this page by file.
     pub order: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_ids: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Line {
     pub line: usize,
     pub column: usize,
+    /// One-based indices into queries, omitted for a single query request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_ids: Vec<usize>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<String>,
@@ -136,6 +143,10 @@ impl Line {
         Self {
             line: hit.line,
             column: column + 1,
+            query_ids: (0..MAX_QUERIES)
+                .filter(|i| hit.query_mask & (1 << i) != 0)
+                .map(|i| i + 1)
+                .collect(),
             text: snippet(&hit.source[hit.start..hit.end], column, hit.length),
             before,
             after,
@@ -168,6 +179,7 @@ impl Block {
             line: line.line,
             column: line.column,
             order,
+            query_ids: line.query_ids.clone(),
         });
         Self {
             start_line,

@@ -60,6 +60,11 @@ fn dispatch(hwnd: HWND, action: Action) -> Result<()> {
                 });
             }
         }
+        Action::MultiQuery => edit(|v| {
+            v.probe.changed();
+            v.probe.form.multi_query ^= true;
+            v.focus = Some(Field::Query);
+        }),
         Action::CaseSensitive | Action::WholeWord | Action::MergeContext => edit(|v| {
             v.probe.changed();
             let f = &mut v.probe.form;

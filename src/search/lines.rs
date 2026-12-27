@@ -1,13 +1,15 @@
-use super::{Budget, SearchError, SearchRequest};
+use super::{Budget, MAX_QUERIES, SearchError, SearchRequest};
 use memchr::{memchr, memchr_iter, memmem::Finder, memrchr};
 
-// Only the case-insensitive path needs a scratch buffer. Bound its size even
-// for a single very large source file and many concurrent clients.
+// All literals share one scan window. Only ASCII folding needs a scratch buffer.
 const FOLD_WINDOW: usize = 64 * 1024;
 const _: () = assert!(FOLD_WINDOW > super::MAX_QUERY);
+const _: () = assert!(MAX_QUERIES <= u8::BITS as usize);
 
 pub(super) struct Matcher {
-    find: Finder<'static>,
+    finders: Vec<Finder<'static>>,
+    longest: usize,
+    report_ids: bool,
     fold: bool,
     whole: bool,
 }
@@ -16,7 +18,10 @@ pub(super) struct Lines<'a> {
     matcher: &'a Matcher,
     original: &'a str,
     folded: Vec<u8>,
-    folded_from: usize,
+    window_start: usize,
+    window_end: usize,
+    // First qualifying offset for each literal, or usize::MAX for a miss.
+    next: [usize; MAX_QUERIES],
     offset: usize,
     line: usize,
 }
@@ -28,18 +33,30 @@ pub(super) struct Hit<'a> {
     pub end: usize,
     pub at: usize,
     pub length: usize,
+    pub query_mask: u8,
 }
 
 impl Matcher {
     pub fn new(request: &SearchRequest) -> Self {
-        let fold =
-            !request.case_sensitive && request.query.bytes().any(|b| b.is_ascii_alphabetic());
-        let mut needle = request.query.clone();
-        if fold {
-            needle.make_ascii_lowercase();
-        }
+        let terms = request.terms();
+        let fold = !request.case_sensitive
+            && terms
+                .iter()
+                .any(|q| q.bytes().any(|b| b.is_ascii_alphabetic()));
+        let finders = terms
+            .iter()
+            .map(|q| {
+                if fold {
+                    Finder::new(&q.to_ascii_lowercase()).into_owned()
+                } else {
+                    Finder::new(q).into_owned()
+                }
+            })
+            .collect();
         Self {
-            find: Finder::new(&needle).into_owned(),
+            finders,
+            longest: terms.iter().map(String::len).max().unwrap(),
+            report_ids: !request.queries.is_empty(),
             whole: request.whole_word,
             fold,
         }
@@ -50,7 +67,9 @@ impl Matcher {
             matcher: self,
             original,
             folded: Vec::new(),
-            folded_from: 0,
+            window_start: 0,
+            window_end: 0,
+            next: [0; MAX_QUERIES],
             offset: 0,
             line: 1,
         }
@@ -63,75 +82,131 @@ fn ident(b: u8) -> bool {
 
 impl<'a> Lines<'a> {
     fn locate(
-        &mut self,
-        mut from: usize,
+        &self,
+        finder: &Finder<'_>,
+        mut pos: usize,
         budget: &Budget<'_>,
-    ) -> Result<Option<usize>, SearchError> {
+    ) -> Result<usize, SearchError> {
         let data = self.original.as_bytes();
-        let find = &self.matcher.find;
-        if !self.matcher.fold {
-            return Ok(find.find(&data[from..]).map(|offset| from + offset));
-        }
-
-        let length = find.needle().len();
-        while from + length <= data.len() {
-            if from + length > self.folded_from + self.folded.len() {
-                budget.check()?;
-                self.folded_from = from;
-                self.folded.clear();
-                self.folded
-                    .extend_from_slice(&data[from..data.len().min(from + FOLD_WINDOW)]);
-                self.folded.make_ascii_lowercase();
-            }
-            if let Some(offset) = find.find(&self.folded[from - self.folded_from..]) {
-                return Ok(Some(from + offset));
-            }
-            // Retain length - 1 bytes of overlap for a cross-window hit.
-            from = self.folded_from + self.folded.len() - length + 1;
-        }
-        Ok(None)
-    }
-
-    /// Find the first qualifying occurrence on each LF/CRLF line. Byte offsets
-    /// remain valid under ASCII folding. No per-line allocation for misses.
-    pub fn next_hit(&mut self, budget: &Budget<'_>) -> Result<Option<Hit<'a>>, SearchError> {
-        let mut from = self.offset;
+        let window = if self.matcher.fold {
+            &self.folded[..]
+        } else {
+            &data[self.window_start..data.len().min(self.window_start + FOLD_WINDOW)]
+        };
         let mut rejected = 0u32;
-        let data = self.original.as_bytes();
-        let length = self.matcher.find.needle().len();
-        while from < data.len() {
+        while let Some(delta) = finder.find(&window[pos - self.window_start..]) {
+            let at = pos + delta;
+            if !self.matcher.whole
+                || ((at == 0 || !ident(data[at - 1]))
+                    && !data
+                        .get(at + finder.needle().len())
+                        .copied()
+                        .is_some_and(ident))
+            {
+                return Ok(at);
+            }
+            // A boundary failure can be followed by an overlapping match.
+            pos = at + 1;
+            rejected += 1;
             if rejected & 1023 == 0 {
                 budget.check()?;
             }
-            let Some(at) = self.locate(from, budget)? else {
-                break;
+        }
+        Ok(usize::MAX)
+    }
+
+    /// Only commit starts for which even the longest needle fits. A shorter
+    /// match in the overlap must not hide an earlier, longer match.
+    fn scan_window(
+        &mut self,
+        from: usize,
+        found: u8,
+        budget: &Budget<'_>,
+    ) -> Result<usize, SearchError> {
+        budget.check()?;
+        let data = self.original.as_bytes();
+        if from >= self.window_end {
+            self.window_start = from;
+            let end = data.len().min(from + FOLD_WINDOW);
+            self.window_end = if end == data.len() {
+                end
+            } else {
+                end - self.matcher.longest + 1
             };
-            if self.matcher.whole
-                && ((at != 0 && ident(data[at - 1]))
-                    || data.get(at + length).copied().is_some_and(ident))
-            {
-                // Do not discard overlapping matches after a boundary failure.
-                from = at + 1;
-                rejected += 1;
+            self.next.fill(0);
+            if self.matcher.fold {
+                self.folded.clear();
+                self.folded.extend_from_slice(&data[from..end]);
+                self.folded.make_ascii_lowercase();
+            }
+        }
+        let mut first = self.window_end;
+        for (i, finder) in self.matcher.finders.iter().enumerate() {
+            if found & (1 << i) != 0 {
                 continue;
             }
-            let skipped = &data[self.offset..at];
-            self.line += memchr_iter(b'\n', skipped).count();
-            let start = memrchr(b'\n', skipped).map_or(self.offset, |i| self.offset + i + 1);
-            let end = memchr(b'\n', &data[at..]).map_or(data.len(), |i| at + i);
-            let hit = Hit {
-                source: self.original,
-                line: self.line,
-                start,
-                end,
-                at,
-                length,
-            };
-            self.offset = end.saturating_add(1);
-            self.line += 1;
-            return Ok(Some(hit));
+            // Cache later hits and misses across lines in this window. A rare
+            // term paired with a common one must not rescan the same suffix.
+            if self.next[i] <= from {
+                self.next[i] = self.locate(finder, from, budget)?;
+            }
+            first = first.min(self.next[i]);
         }
-        Ok(None)
+        Ok(first)
+    }
+
+    /// Emit each LF/CRLF line once, at its earliest valid byte column. Keep
+    /// scanning a long line only while another literal could add a new ID.
+    pub fn next_hit(&mut self, budget: &Budget<'_>) -> Result<Option<Hit<'a>>, SearchError> {
+        let data = self.original.as_bytes();
+        let mut from = self.offset;
+        let at = loop {
+            if from >= data.len() {
+                return Ok(None);
+            }
+            let first = self.scan_window(from, 0, budget)?;
+            if first < self.window_end {
+                break first;
+            }
+            from = self.window_end;
+        };
+        let skipped = &data[self.offset..at];
+        let line = self.line + memchr_iter(b'\n', skipped).count();
+        let start = memrchr(b'\n', skipped).map_or(self.offset, |i| self.offset + i + 1);
+        let end = memchr(b'\n', &data[at..]).map_or(data.len(), |i| at + i);
+        let finders = &self.matcher.finders;
+        let length = finders
+            .iter()
+            .zip(self.next)
+            .filter(|(_, pos)| *pos == at)
+            .map(|(finder, _)| finder.needle().len())
+            .max()
+            .unwrap();
+        let mut query_mask = 0u8;
+        if self.matcher.report_ids {
+            loop {
+                for (i, &pos) in self.next[..finders.len()].iter().enumerate() {
+                    if pos < end.min(self.window_end) {
+                        query_mask |= 1 << i;
+                    }
+                }
+                if end <= self.window_end || query_mask.count_ones() as usize == finders.len() {
+                    break;
+                }
+                self.scan_window(self.window_end, query_mask, budget)?;
+            }
+        }
+        self.offset = end.saturating_add(1);
+        self.line = line + 1;
+        Ok(Some(Hit {
+            source: self.original,
+            line,
+            start,
+            end,
+            at,
+            length,
+            query_mask,
+        }))
     }
 }
 
@@ -142,6 +217,38 @@ mod tests {
         sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn all_ids_survive_window_edges_long_lines_and_cached_misses() {
+        let budget = Budget {
+            cancelled: &AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let mut request = SearchRequest::any(["e", "Needle", "Need", "尾", "never", "e"]);
+        for case_sensitive in [false, true] {
+            request.case_sensitive = case_sensitive;
+            let matcher = Matcher::new(&request);
+            for overlap in 0..=6 {
+                let pad = " ".repeat(FOLD_WINDOW - overlap);
+                let source = format!("{pad}Needle{pad}{pad}尾\r\ne\ne\n尾");
+                let mut lines = matcher.lines(&source);
+                let first = lines.next_hit(&budget).unwrap().unwrap();
+                assert_eq!(
+                    (first.at, first.length, first.query_mask),
+                    (pad.len(), 6, 0b101111)
+                );
+                for (number, mask) in [(2, 0b100001), (3, 0b100001), (4, 0b001000)] {
+                    let hit = lines.next_hit(&budget).unwrap().unwrap();
+                    assert_eq!(
+                        (hit.line, hit.at - hit.start, hit.query_mask),
+                        (number, 0, mask)
+                    );
+                }
+                assert!(lines.next_hit(&budget).unwrap().is_none());
+                assert!(lines.folded.len() <= FOLD_WINDOW);
+            }
+        }
+    }
 
     #[test]
     fn folded_matches_cross_windows_without_skips_or_duplicates() {

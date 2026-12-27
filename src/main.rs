@@ -69,6 +69,9 @@ enum Command {
 struct Query {
     /// Literal single-line text to find.
     query: String,
+    /// Also match this literal. Repeat for up to 8 terms including the first.
+    #[arg(long = "or", value_name = "TEXT")]
+    alternatives: Vec<String>,
     /// Fold ASCII letter case.
     #[arg(short = 'i', long)]
     ignore_case: bool,
@@ -98,7 +101,11 @@ struct Query {
 
 impl From<Query> for SearchRequest {
     fn from(q: Query) -> Self {
-        let mut request = Self::new(q.query);
+        let mut request = if q.alternatives.is_empty() {
+            Self::new(q.query)
+        } else {
+            Self::any(std::iter::once(q.query).chain(q.alternatives))
+        };
         request.case_sensitive = !q.ignore_case;
         request.whole_word = q.whole_word;
         request.root = q.root_name;

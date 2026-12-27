@@ -24,6 +24,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 打开 `bin\CodeSearchPanel.exe`，在「索引管理」中添加或拖入源码目录。进入「搜索测试」（`Ctrl+4`），输入关键词后按 Enter。测试通过面板的本机 MCP 管道发起，复用当前索引，每次调用临时占用一个连接。无需另起服务或配置 AI 客户端。
 
 - 例如搜索 `Tick`，勾选「整词匹配」，在「通配路径」填 `Source/**/*.cpp`，上下文填 `1`。点击「通配路径」可切换为「指定文件」，填写相对根目录的文件路径。留空表示不限制路径。
+- 勾选「多词 OR」后用 `|` 分隔关键词，例如 `Tick | BeginPlay`。面板会去掉每项两端的空白，命中行旁的 `[1, 2]` 表示两项都匹配。关闭此选项时，竖线和首尾空格按原文搜索。
 - 勾选「合并上下文」可将同一页、同一文件内相邻或重叠的片段合为连续代码块。命令行对应 `search Tick -C 2 --format blocks`。
 - 「结果」按文件展示代码，`›` 标记命中行，位置为行号和 UTF-8 字节列号。右下角箭头可翻页，游标自动填写，也可手动粘贴。修改搜索条件会清空旧游标。索引更新后若游标失效，清空游标从头查。
 - 「请求 JSON」和「响应 JSON」展示本次调用的完整 JSON-RPC 消息。点击「复制」可复制当前视图。参数错误、未就绪和超时会单独提示。
@@ -83,7 +84,10 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 .\bin\codesearch.exe index --project-root .
 
 # 一次性查询并打印第一页，便于检查范围和匹配规则
-.\bin\codesearch.exe search 'AActor::BeginPlay(' --engine-root D:\PROJECT\ue_index -C 1
+.\bin\codesearch.exe search 'AActor::BeginPlay' --engine-root D:\PROJECT\ue_index -C 1
+
+# 用 --or 添加可选关键词，-w 对全部关键词启用整词匹配
+.\bin\codesearch.exe search Tick --or BeginPlay --or EndPlay -w
 ~~~
 
 `cargo build --locked --release` 也可独立构建，产物位于 `target/release`。`index` 和 `search` 都会在退出时释放内存，`search` 不发放跨进程游标。**连续检索请复用 MCP 会话**，避免每条搜索都重新建库。
@@ -93,7 +97,7 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 调用 `search_source` 时，可以从限定名开始，或者在特定目录按整词查找。以下分别是两次工具调用的 `arguments`。
 
 ~~~json
-{"query":"AActor::BeginPlay(","root":"ue_index","contextLines":1}
+{"query":"AActor::BeginPlay","root":"ue_index","contextLines":1}
 ~~~
 
 ~~~json
@@ -102,7 +106,8 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 | 参数 | 含义 |
 | --- | --- |
-| `query` | 必填，单行字面量，保留首尾空格，不接受纯空白或 NUL，最多 256 个 UTF-8 字节 |
+| `query` | 与 `queries` 必选其一。单行字面量，保留首尾空格，不接受纯空白或 NUL，最多 256 个 UTF-8 字节 |
+| `queries` | 1–8 个字面量的数组，每项限制同 `query`。匹配任意一项即可，共用大小写、整词、路径及分页参数 |
 | `caseSensitive` | 默认 `true`。设为 `false` 折叠 ASCII 大小写 |
 | `wholeWord` | 默认 `false`。设为 `true` 要求匹配两侧都不是 `[a-zA-Z0-9_]`，可排除 `TickComponent` 中的 `Tick` |
 | `root` | 默认全部。根目录末级名称，同名追加 `-2` 等，具体可查 `tools/list` |
@@ -135,6 +140,29 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 - `updating: true` 表示已知存在待发布的改动或查询时快照已更换。保存后有短暂延迟，刚写入、通知还未送达时也可能查到旧版。`generation` 标识本次读取的快照。
 - `coverage` 非零时列出全索引的 `unreadable`、`tooLarge`、`binary` 和 `lossy`。前三类未完整收录，最后一类使用了替换字符。零命中只针对当前已索引内容。
 - `isError: true` 表示本次查询未成功。`indexing` 可按 `retryAfterMs` 重试。`timeout` 可通过限定根目录、文件或使用更具体的词重试。两者都不能当作搜空。
+
+### 多词搜索和 UE 源码定位
+
+查 C++ 定义时，先搜 `类名::函数名`，配合 `contextLines: 1` 确认参数列表。比如 `UCharacterMovementComponent::MoveAutonomous` 后的左括号可能独占下一行，带上 `(` 会漏掉这类定义。
+
+查 UE RPC 时，下划线属于标识符，整词搜索原名不会匹配 `_Implementation`。可把原名和实现名放进同一组 `queries`。如果声明带有 `WithValidation`，再加上 `_Validate`。
+
+~~~json
+{
+  "queries": [
+    "ServerTryActivateAbility",
+    "ServerTryActivateAbility_Implementation",
+    "ServerTryActivateAbility_Validate"
+  ],
+  "wholeWord": true,
+  "filePattern": "Engine/Plugins/Runtime/GameplayAbilities/Source/GameplayAbilities/**",
+  "limit": 50
+}
+~~~
+
+同一行只计一次。`matches[]` 和 `blocks[].hits[]` 中的 `queryIds` 按输入顺序列出这行命中的全部编号，从 1 开始。例如 `[2]` 表示只命中实现名，`[1, 3]` 表示原名和校验名都出现了。重复的输入项保留各自编号。`column` 指向该行最靠左的合格匹配。长行预览可能没有显示其余匹配，可用 `read_source` 查看完整行。
+
+每页共享同一个索引快照、条数、字节和时间预算。`hasMore` 为真时，保持关键词顺序和其他参数不变，带上 `cursor` 继续。使用单个 `query` 时省略 `queryIds`。搜索服务按输入的字面量匹配，不自动添加后缀或跨行匹配。
 
 ### 精确路径的收录状态
 

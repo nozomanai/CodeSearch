@@ -24,17 +24,21 @@ fn definitions(roots: &[Root]) -> Value {
     let annotations = json!({ "readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false });
     let search = json!({
         "name": SEARCH,
-        "description": "Search source lines for literal text, including comments and strings. Prefer qualified names or narrow the path. Results are JSON grouped by root and relative path with 1-based lines and UTF-8 byte columns. Use read_source for full lines or larger ranges. If updating is true, retry after edits settle. If hasMore is true, repeat the arguments plus cursor=nextCursor. No regex or semantic resolution. Check coverage for skipped or lossy files.",
+        "description": "Search source lines, including comments and strings. Supply exactly one of query or queries (literal OR). For C++ definitions, search ClassName::FunctionName without the trailing '(' as it may be on the next line. Inspect contextLines or read_source to confirm. For UE RPCs with wholeWord, include Foo, Foo_Implementation and, for WithValidation, Foo_Validate in queries. Results use 1-based lines and UTF-8 byte columns grouped by root and path. Check coverage for skipped or lossy files. If updating, retry after edits settle. If hasMore, repeat unchanged arguments plus cursor=nextCursor. No regex or semantic resolution.",
         "annotations": annotations,
         "inputSchema": {
-            "type":"object", "additionalProperties":false, "required":["query"],
+            "type":"object", "additionalProperties":false,
+            "oneOf":[{"required":["query"]},{"required":["queries"]}],
             "properties":{
                 "query":{"type":"string","minLength":1,"maxLength":search::MAX_QUERY,
-                    "description":"Single-line literal, up to 256 UTF-8 bytes. Example: AActor::BeginPlay("},
+                    "description":"Single-line literal, up to 256 UTF-8 bytes. Example: AActor::BeginPlay"},
+                "queries":{"type":"array","minItems":1,"maxItems":search::MAX_QUERIES,
+                    "items":{"type":"string","minLength":1,"maxLength":search::MAX_QUERY},
+                    "description":"OR of single-line literals, up to 256 UTF-8 bytes each. Each matching line counts once. Matches and block hits include queryIds (all matching 1-based input positions) and column (earliest match). Keep input order when paging."},
                 "caseSensitive":{"type":"boolean","default":true,
                     "description":"Set false for ASCII case-insensitive matching."},
                 "wholeWord":{"type":"boolean","default":false,
-                    "description":"Both boundaries must be outside [a-zA-Z0-9_]."},
+                    "description":"Both boundaries must be outside [a-zA-Z0-9_]. Underscore is part of a word."},
                 "root":{"type":"string","enum":names,"description":"Optional root name. Omit to search all."},
                 "file":{"type":"string","maxLength":search::MAX_PATH,
                     "description":"Exact root-relative path. Cannot combine with filePattern. Even with zero hits, scopeStatus reports indexed (one file), not_in_index (none in this snapshot) or ambiguous (multiple files searched)."},
@@ -187,6 +191,13 @@ pub(super) fn dispatch(mut input: Value, roots: &[Root]) -> Action {
         "tools/call" => {
             let args = input["params"]["arguments"].take();
             let parsed = match input["params"]["name"].as_str() {
+                Some(SEARCH) if args.get("query").is_some() && args.get("queries").is_some() => {
+                    return Action::Reply(failure(
+                        &id,
+                        modern,
+                        SearchError::Invalid("provide exactly one of query or queries"),
+                    ));
+                }
                 Some(SEARCH) => serde_json::from_value(args).map(Request::Search),
                 Some(READ) => serde_json::from_value(args).map(Request::Read),
                 _ => return Action::Reply(error(&id, -32602, "Unknown tool; see tools/list")),

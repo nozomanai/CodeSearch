@@ -51,6 +51,7 @@ pub enum Field {
 
 pub struct Form {
     pub query: String,
+    pub multi_query: bool,
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub blocks: bool,
@@ -68,6 +69,7 @@ impl Default for Form {
         let defaults = SearchRequest::new("");
         Self {
             query: String::new(),
+            multi_query: false,
             case_sensitive: defaults.case_sensitive,
             whole_word: defaults.whole_word,
             blocks: false,
@@ -84,7 +86,11 @@ impl Default for Form {
 
 impl Form {
     fn request(&self) -> Result<Value> {
-        let mut args = SearchRequest::new(&self.query);
+        let mut args = if self.multi_query {
+            SearchRequest::any(self.query.split('|').map(str::trim))
+        } else {
+            SearchRequest::new(&self.query)
+        };
         args.case_sensitive = self.case_sensitive;
         args.whole_word = self.whole_word;
         if self.blocks {
@@ -271,6 +277,20 @@ fn pretty(value: &Value) -> String {
     format!("{value:#}").replace('\n', "\r\n")
 }
 
+fn write_hit(
+    body: &mut String,
+    line: usize,
+    column: usize,
+    ids: &[usize],
+    text: &str,
+) -> std::fmt::Result {
+    write!(body, "› {line:>6}:{column:<3}")?;
+    if !ids.is_empty() {
+        write!(body, " {ids:?}")?;
+    }
+    writeln!(body, " │ {text}\r")
+}
+
 impl Report {
     fn error(title: &str, body: String) -> Self {
         Self {
@@ -376,7 +396,7 @@ impl Report {
                 for (i, text) in block.text.split('\n').enumerate() {
                     let line = block.start_line + i;
                     if let Some(hit) = hits.next_if(|hit| hit.line == line) {
-                        writeln!(body, "› {line:>6}:{:<3} │ {text}\r", hit.column)?;
+                        write_hit(&mut body, line, hit.column, &hit.query_ids, text)?;
                     } else {
                         writeln!(body, "  {line:>6}     │ {text}\r")?;
                     }
@@ -391,7 +411,7 @@ impl Report {
                         hit.line - hit.before.len() + i
                     )?;
                 }
-                writeln!(body, "› {:>6}:{:<3} │ {}\r", hit.line, hit.column, hit.text)?;
+                write_hit(&mut body, hit.line, hit.column, &hit.query_ids, &hit.text)?;
                 for (i, text) in hit.after.iter().enumerate() {
                     writeln!(body, "  {:>6}     │ {text}\r", hit.line + i + 1)?;
                 }

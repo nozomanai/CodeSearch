@@ -189,6 +189,20 @@ impl Segment {
         }
     }
 
+    /// Intersect postings within each literal, then lazily merge the sorted
+    /// streams. A document matching several filters is still visited once.
+    pub fn candidates_any(&self, filters: &[Filter], start: usize) -> Candidates<'_> {
+        if let [only] = filters {
+            return self.candidates(only, start);
+        }
+        Candidates::Union(
+            filters
+                .iter()
+                .map(|f| self.candidates(f, start).peekable())
+                .collect(),
+        )
+    }
+
     /// Intersect lazily, starting with the shortest posting. Never construct
     /// the full set of candidates for a broad, limited query.
     pub fn candidates(&self, filter: &Filter, start: usize) -> Candidates<'_> {
@@ -221,6 +235,7 @@ impl Segment {
 pub(crate) enum Candidates<'a> {
     All(std::ops::Range<usize>),
     Intersect { lists: Vec<&'a [u16]>, pos: usize },
+    Union(Vec<std::iter::Peekable<Candidates<'a>>>),
 }
 
 impl Iterator for Candidates<'_> {
@@ -228,6 +243,13 @@ impl Iterator for Candidates<'_> {
     fn next(&mut self) -> Option<usize> {
         match self {
             Self::All(range) => range.next(),
+            Self::Union(streams) => {
+                let id = streams.iter_mut().filter_map(|s| s.peek().copied()).min()?;
+                for stream in streams {
+                    stream.next_if_eq(&id);
+                }
+                Some(id)
+            }
             Self::Intersect { lists, pos } => loop {
                 let id = *lists[0].get(*pos)?;
                 *pos += 1;

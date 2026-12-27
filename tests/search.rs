@@ -49,6 +49,86 @@ fn verifies_full_string_and_respects_file_boundaries() {
 }
 
 #[test]
+fn rpc_queries_union_files_and_keep_ids_across_formats_and_pages() {
+    let (_dir, svc) = build(&[
+        (
+            "Source/A.h",
+            "void ServerTryActivateAbility();\n// ServerTryActivateAbility",
+        ),
+        (
+            "Source/B.cpp",
+            "void C::ServerTryActivateAbility_Implementation() {}",
+        ),
+        (
+            "Source/C.cpp",
+            "bool C::ServerTryActivateAbility_Validate() {}\n中 ServerTryActivateAbility_Validate(); ServerTryActivateAbility();",
+        ),
+        ("Source/Ignore.cpp", "ServerTryActivateAbility_Other"),
+        ("Other.h", "ServerTryActivateAbility"),
+    ]);
+    let mut q = SearchRequest::any([
+        "ServerTryActivateAbility",
+        "ServerTryActivateAbility_Implementation",
+        "ServerTryActivateAbility_Validate",
+    ]);
+    q.whole_word = true;
+    q.file_pattern = Some("Source/**".into());
+    q.per_file = Some(1);
+    q.limit = 2;
+    for format in [SearchFormat::Matches, SearchFormat::Blocks] {
+        q.format = format;
+        let mut observed = Vec::new();
+        loop {
+            let page = svc.search(q.clone()).unwrap();
+            assert_eq!(page.scope_status, None);
+            let mut hits = Vec::new();
+            for file in page.files {
+                for h in file.matches {
+                    hits.push((
+                        hits.len() + 1,
+                        file.path.clone(),
+                        h.line,
+                        h.column,
+                        h.query_ids,
+                    ));
+                }
+                for h in file.blocks.into_iter().flat_map(|b| b.hits) {
+                    hits.push((h.order, file.path.clone(), h.line, h.column, h.query_ids));
+                }
+            }
+            assert_eq!(hits.len(), page.returned_matches);
+            hits.sort_unstable();
+            observed.extend(
+                hits.into_iter()
+                    .map(|(_, path, line, column, ids)| (path, line, column, ids)),
+            );
+            q.cursor = page.next_cursor;
+            if q.cursor.is_none() {
+                break;
+            }
+            let mut changed = q.clone();
+            changed.queries.swap(0, 1);
+            assert!(matches!(svc.search(changed), Err(SearchError::Cursor)));
+        }
+        assert_eq!(
+            observed,
+            [
+                ("Source/A.h".into(), 1, 6, vec![1]),
+                ("Source/B.cpp".into(), 1, 9, vec![2]),
+                ("Source/C.cpp".into(), 1, 9, vec![3]),
+                ("Source/A.h".into(), 2, 4, vec![1]),
+                ("Source/C.cpp".into(), 2, 5, vec![1, 3]),
+            ]
+        );
+    }
+    q.file_pattern = None;
+    q.file = Some("Source/B.cpp".into());
+    let page = svc.search(q).unwrap();
+    assert_eq!(page.scope_status, Some(ScopeStatus::Indexed));
+    assert_eq!(page.files[0].blocks[0].hits[0].query_ids, [2]);
+}
+
+#[test]
 fn identifier_case_and_context_use_original_utf8_byte_columns() {
     let (_dir, svc) = build(&[(
         "Source/角色.cpp",

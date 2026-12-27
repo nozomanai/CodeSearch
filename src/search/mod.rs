@@ -25,6 +25,7 @@ pub const DEFAULT_PER_FILE: usize = 2;
 pub const MAX_LIMIT: usize = 50;
 pub const MAX_CONTEXT: usize = 3;
 pub const MAX_QUERY: usize = 256;
+pub const MAX_QUERIES: usize = 8;
 pub const MAX_PATH: usize = 1024;
 const MAX_EXTRA_SCAN: Duration = Duration::from_millis(25);
 
@@ -47,7 +48,10 @@ impl SearchFormat {
 #[derive(Debug, Clone, Deserialize, Serialize, Hash)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
     #[serde(default = "yes")]
     pub case_sensitive: bool,
     #[serde(default)]
@@ -81,6 +85,7 @@ impl SearchRequest {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            queries: Vec::new(),
             case_sensitive: true,
             whole_word: false,
             root: None,
@@ -94,13 +99,38 @@ impl SearchRequest {
         }
     }
 
+    /// Search the union of these literals. IDs in the response are one-based.
+    pub fn any(queries: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            queries: queries.into_iter().map(Into::into).collect(),
+            ..Self::new("")
+        }
+    }
+
+    fn terms(&self) -> &[String] {
+        if self.queries.is_empty() {
+            std::slice::from_ref(&self.query)
+        } else {
+            &self.queries
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), SearchError> {
-        if self.query.trim().is_empty()
-            || self.query.contains(['\r', '\n', '\0'])
-            || self.query.len() > MAX_QUERY
+        if self.query.is_empty() == self.queries.is_empty() {
+            return Err(SearchError::Invalid(
+                "provide exactly one of query or queries",
+            ));
+        }
+        if self.queries.len() > MAX_QUERIES {
+            return Err(SearchError::Invalid("queries must contain 1..8 literals"));
+        }
+        if self
+            .terms()
+            .iter()
+            .any(|q| q.trim().is_empty() || q.contains(['\r', '\n', '\0']) || q.len() > MAX_QUERY)
         {
             return Err(SearchError::Invalid(
-                "query must be a non-blank single line of at most 256 UTF-8 bytes",
+                "each query must be a non-blank single line of at most 256 UTF-8 bytes",
             ));
         }
         if !(1..=MAX_LIMIT).contains(&self.limit)
@@ -279,7 +309,7 @@ struct Scan<'a> {
     snapshot: &'a Snapshot,
     config: &'a Config,
     scope: Scope,
-    filter: Filter,
+    filters: Vec<Filter>,
     matcher: Matcher,
     per_file: usize,
 }
@@ -301,7 +331,7 @@ impl Scan<'_> {
             snapshot,
             config,
             scope: Scope::new(snapshot, config, request, budget)?,
-            filter: Filter::new(&request.query),
+            filters: request.terms().iter().map(|q| Filter::new(q)).collect(),
             matcher: Matcher::new(request),
             per_file: request.per_file.unwrap_or(if request.file.is_some() {
                 request.limit
@@ -323,7 +353,8 @@ impl Scan<'_> {
                 let first = files.partition_point(|&location| location < start);
                 for &(si, id) in &files[first..] {
                     budget.check()?;
-                    if self.snapshot.segments[si].is_candidate(&self.filter, id)
+                    let segment = &self.snapshot.segments[si];
+                    if self.filters.iter().any(|f| segment.is_candidate(f, id))
                         && let Some(next) = visit(si, id)?
                     {
                         return Ok(Some(next));
@@ -347,7 +378,7 @@ impl Scan<'_> {
                     } else {
                         0
                     };
-                    for id in segment.candidates(&self.filter, from) {
+                    for id in segment.candidates_any(&self.filters, from) {
                         budget.check()?;
                         if glob
                             .as_ref()

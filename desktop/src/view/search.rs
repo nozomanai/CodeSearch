@@ -99,7 +99,13 @@ impl Scene<'_, '_> {
         let w = r.w - 2. * pad;
         let gap = ((r.h - 2. * pad - 260.) / 6.).clamp(6., 28.);
         let mut y = r.y + pad;
-        self.input(Field::Query, rect(x, y, w, 38.));
+        self.input(Field::Query, rect(x, y, w - 88., 38.));
+        self.option(
+            Action::MultiQuery,
+            rect(x + w - 78., y, 78., 38.),
+            "多词 OR",
+            self.v.probe.form.multi_query,
+        );
         y += 38. + gap;
         self.option(
             Action::CaseSensitive,
@@ -190,6 +196,11 @@ impl Scene<'_, '_> {
                 ("正在请求 MCP…", "等待本机服务响应")
             } else if !self.v.controller.running() {
                 ("尚未启动索引", "请在「索引管理」中添加目录或启动索引。")
+            } else if self.v.probe.form.multi_query {
+                (
+                    "用 | 分隔多个关键词",
+                    "例如 Tick | BeginPlay，最多 8 个，匹配任意一个即可。",
+                )
             } else {
                 (
                     "输入关键词开始搜索",
