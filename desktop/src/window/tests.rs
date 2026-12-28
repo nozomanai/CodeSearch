@@ -40,7 +40,7 @@ fn search_fields_paging_json_and_index_settings() -> Result<()> {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.lpszClassName,
-            w!("test"),
+            &shell::title(),
             WS_POPUP,
             0,
             0,
@@ -52,6 +52,7 @@ fn search_fields_paging_json_and_index_settings() -> Result<()> {
             None,
         )?
     };
+    assert!(edits::text(hwnd).ends_with(concat!(" v", env!("CARGO_PKG_VERSION"))));
     PANEL.with(|cell| {
         cell.replace(Some(Panel {
             hwnd,

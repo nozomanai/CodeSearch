@@ -1,6 +1,6 @@
 [package]
 name = "codesearch-panel"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.91"
 description = "CodeSearch desktop index service"

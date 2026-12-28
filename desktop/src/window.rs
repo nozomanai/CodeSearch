@@ -313,7 +313,7 @@ pub fn run() -> Result<()> {
         let min = outer_size(MIN_WIDTH, MIN_HEIGHT, dpi);
         let width = desired.x.min((w - 40).max(min.x)).min(w);
         let height = desired.y.min((h - 40).max(min.y)).min(h);
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), shell::CLASS, shell::TITLE, STYLE,
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), shell::CLASS, &shell::title(), STYLE,
             area.left + (w - width) / 2, area.top + (h - height) / 2, width, height, None, None, Some(module), None)?;
         let view = View { tray: shell::notify(hwnd, small, true), ..Default::default() };
         PANEL.with(|cell| cell.replace(Some(Panel {

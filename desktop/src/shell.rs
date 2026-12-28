@@ -15,9 +15,13 @@ use windows::{
 };
 
 pub const CLASS: PCWSTR = w!("CodeSearch.Panel.Window.v1");
-pub const TITLE: PCWSTR = w!("CodeSearch 控制面板");
+const TITLE: &str = concat!("CodeSearch 控制面板 v", env!("CARGO_PKG_VERSION"));
 pub const TRAY: u32 = WM_APP + 1;
 pub const RESTORE: u32 = WM_APP + 2;
+
+pub fn title() -> HSTRING {
+    HSTRING::from(TITLE)
+}
 
 pub struct Instance(HANDLE);
 
@@ -72,7 +76,9 @@ pub fn notify(hwnd: HWND, icon: HICON, add: bool) -> bool {
         ..Default::default()
     };
     let mut tip = [0u16; 128];
-    for (dst, src) in tip.iter_mut().zip("CodeSearch · 单击打开控制面板，右键查看菜单".encode_utf16()) {
+    let tooltip = TITLE.encode_utf16().chain(" · 单击打开，右键查看菜单".encode_utf16());
+    let max_len = tip.len() - 1; // Reserve the terminating NUL.
+    for (dst, src) in tip.iter_mut().zip(tooltip.take(max_len)) {
         *dst = src;
     }
     data.szTip = tip;
@@ -92,13 +98,13 @@ pub fn notify(hwnd: HWND, icon: HICON, add: bool) -> bool {
 pub fn error(hwnd: Option<HWND>, error: &anyhow::Error) {
     let message = HSTRING::from(format!("{error:#}"));
     // SAFETY: all strings live throughout the modal dialog.
-    unsafe { MessageBoxW(hwnd, &message, TITLE, MB_OK | MB_ICONWARNING); }
+    unsafe { MessageBoxW(hwnd, &message, &title(), MB_OK | MB_ICONWARNING); }
 }
 
 pub fn confirm(hwnd: HWND, text: &str) -> bool {
     let message = HSTRING::from(text);
     // SAFETY: the message and title are both null-terminated and borrowed.
-    unsafe { MessageBoxW(Some(hwnd), &message, TITLE, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
+    unsafe { MessageBoxW(Some(hwnd), &message, &title(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
 }
 
 struct Apartment;

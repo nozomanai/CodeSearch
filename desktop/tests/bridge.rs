@@ -65,10 +65,9 @@ fn panel_bridge_survives_late_start_restart_and_root_changes() {
         assert!(error.get("rootsTruncated").is_none());
     };
     // Codex can finish discovery long before the UI creates its pipe.
-    assert_eq!(
-        rpc("initialize", json!({}))["serverInfo"]["name"],
-        "codesearch"
-    );
+    let handshake = rpc("initialize", json!({}));
+    assert_eq!(handshake["serverInfo"]["name"], "codesearch");
+    assert_eq!(handshake["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(rpc("tools/list", json!({})), Value::Null);
     check_unavailable(rpc("tools/call", search("unknown")));
     assert_eq!(rpc("ping", json!({})), json!({}));

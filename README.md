@@ -19,6 +19,8 @@ Windows、i7-13700、Release，Lyra 加 UE 共 123,352 个文件，启用文件�
 
 ## 在 Windows 上使用
 
+窗口标题栏和系统托盘图标的悬停提示都会显示当前面板的版本号。运行 `bin\codesearch.exe --version` 可查看命令行版本。两者共用根目录 [Cargo.toml](Cargo.toml) 中 `[workspace.package]` 下的 `version`。
+
 ### 在面板中编辑文件后缀
 
 打开 `bin\CodeSearchPanel.exe`，在「索引管理」的目录列表上方查看当前文件后缀和数量。点击「编辑」可增删后缀，使用逗号、空格或换行分隔。允许带前导点，忽略 ASCII 大小写并自动去重。例如 `.CPP, h, ini` 会只收录这三种后缀。至少保留一种后缀。

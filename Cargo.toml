@@ -1,6 +1,6 @@
 [package]
 name = "codesearch"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.91"
 description = "Local, uncompressed in-memory source search over MCP stdio"
@@ -10,6 +10,9 @@ publish = false
 members = ["desktop"]
 default-members = [".", "desktop"]
 resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
 
 [features]
 default = ["cpp-guards"]
